@@ -94,7 +94,7 @@ and on every save.
 
 ## Commands it runs and dependencies
 
-No root and no `sudo` or `pkexec`.
+No sudo or pkexec is required.
 
 - `hyprctl monitors all -j` to read the screens
 - `hyprctl eval` with `hl.monitor({...})` rules to apply a layout (needs an
