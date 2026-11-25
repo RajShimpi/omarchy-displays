@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "techspawn.displays",
+  "name": "Displays",
+  "version": "1.0.0",
+  "author": "Techspawn",
+  "license": "MIT",
+  "description": "Arrange and configure external monitors (side, resolution, refresh, scale, rotation, mirroring) with apply-and-revert, and auto-apply a saved layout per monitor setup when you plug in.",
+  "kinds": [
+    "bar-widget",
+    "service"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml",
+    "service": "Service.qml"
+  },
+  "barWidget": {
+    "displayName": "Displays",
+    "description": "Arrange monitors, set resolution, refresh, scale, rotation and mirroring",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

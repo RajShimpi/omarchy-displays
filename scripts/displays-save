@@ -1,0 +1,22 @@
+#!/bin/bash
+# Write the Displays panel's monitor rules (read from stdin) into a managed
+# block of ~/.config/hypr/monitors.lua, replacing the previous block if any.
+# monitors.lua is the file Omarchy's own monitor watcher reads, so the laptop
+# screen's position and scale set here are the ones it restores.
+set -euo pipefail
+
+file="${1:-$HOME/.config/hypr/monitors.lua}"
+begin="-- >>> techspawn.displays (managed by the Displays bar panel; edits here are overwritten)"
+end="-- <<< techspawn.displays"
+
+block="$begin"$'\n'"$(cat)"$'\n'"$end"
+touch "$file"
+cp "$file" "$file.bak.displays"
+tmp=$(mktemp "$file.XXXXXX")
+BLOCK="$block" awk '
+  /^-- >>> techspawn\.displays/ { skip = 1; if (!done) print ENVIRON["BLOCK"]; done = 1; next }
+  /^-- <<< techspawn\.displays/ { skip = 0; next }
+  !skip { print }
+  END { if (!done) { print ""; print ENVIRON["BLOCK"] } }
+' "$file" >"$tmp"
+mv "$tmp" "$file"
