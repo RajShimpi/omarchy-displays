@@ -10,9 +10,10 @@ import "Model.js" as Model
 // Displays: arrange external monitors like GNOME's Display settings.
 // Drag screens to choose which side they sit on (the shared edge is where the
 // cursor crosses), pick resolution / refresh / scale / rotation / mirroring,
-// then Apply. Changes go live at once and revert after 15 s unless kept;
-// Keep writes them into a managed block of ~/.config/hypr/monitors.lua so they
-// survive a restart (scripts/displays-save).
+// then Apply. Changes go live at once and revert after 15 s unless kept.
+// Keep saves the layout for this set of screens; with "Save to monitors.lua"
+// switched on it also writes a managed block of ~/.config/hypr/monitors.lua so
+// the layout survives a restart (scripts/displays-store).
 Panel {
   id: root
   moduleName: "techspawn.displays"
@@ -20,12 +21,17 @@ Panel {
   manageIpc: true
 
   readonly property string configPath: Quickshell.env("HOME") + "/.config/hypr/monitors.lua"
-  readonly property string saveScript: Qt.resolvedUrl("scripts/displays-save").toString().replace(/^file:\/\//, "")
+  readonly property string storeScript: Qt.resolvedUrl("scripts/displays-store").toString().replace(/^file:\/\//, "")
   readonly property int confirmSeconds: 15
   readonly property string profilesPath: Quickshell.env("HOME") + "/.config/omarchy/display-profiles.json"
   property var store: Model.parseProfiles("")
   readonly property string setupKey: Model.setupKey(live)
   readonly property var setupProfile: store.profiles[setupKey] || null
+  // monitors.lua is only written after the user opts in. A managed block that is
+  // already there (earlier versions) counts as opted in until switched off.
+  property bool configHasBlock: false
+  readonly property bool saveToConfig: store.writeConfig === undefined ? configHasBlock : store.writeConfig === true
+  property string pendingStore: ""
 
   property var live: []          // what Hyprland reports right now
   property var edit: []          // what the panel is showing / editing
@@ -155,18 +161,39 @@ Panel {
   function keep() {
     snapshot = null
     countdown = 0
-    saveProc.command = ["sh", "-c", 'printf "%s\\n" "$1" | "$2" "$3"', "sh", Model.configBlock(live), saveScript, configPath]
-    saveProc.running = true
     saveProfile()
+    if (!saveToConfig) {
+      status = "Kept. monitors.lua was not changed."
+    } else if (!saveProc.running) {
+      saveProc.payload = Model.configBlock(live) + "\n"
+      saveProc.stdinEnabled = true
+      saveProc.running = true
+    }
   }
 
   // ---- profiles (Service.qml applies them on hotplug) ----
 
   function writeStore(next) {
     store = next
-    profileWriteProc.command = ["sh", "-c", 'printf "%s\\n" "$1" > "$2.tmp" && mv "$2.tmp" "$2"',
-      "sh", JSON.stringify(next, null, 2), profilesPath]
+    pendingStore = JSON.stringify(next)
+    flushStore()
+  }
+
+  // The data goes over stdin: monitor descriptions can carry serial numbers.
+  function flushStore() {
+    if (pendingStore === "" || profileWriteProc.running) return
+    profileWriteProc.payload = pendingStore
+    pendingStore = ""
+    profileWriteProc.stdinEnabled = true
     profileWriteProc.running = true
+  }
+
+  function setSaveToConfig(on) {
+    var next = Model.clone(store)
+    next.writeConfig = on
+    writeStore(next)
+    status = on ? "Keep will now also write monitors.lua."
+      : "monitors.lua will not be changed. A block already in it stays until you remove it."
   }
 
   function saveProfile() {
@@ -226,12 +253,36 @@ Panel {
     onLoaded: root.store = Model.parseProfiles(text())
   }
 
-  Process { id: profileWriteProc }
+  FileView {
+    path: root.configPath
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.configHasBlock = /^-- >>> techspawn\.displays/m.test(text())
+    onLoadFailed: root.configHasBlock = false
+  }
+
+  Process {
+    id: profileWriteProc
+    property string payload: ""
+    command: [root.storeScript, "profiles"]
+    // Closing stdin after the write tells the script the data is complete.
+    onStarted: { write(payload); payload = ""; stdinEnabled = false }
+    onExited: function(code) {
+      if (code !== 0) root.status = "Couldn't save the layout profile."
+      Qt.callLater(root.flushStore)
+    }
+  }
 
   Process {
     id: saveProc
+    property string payload: ""
+    command: [root.storeScript, "save"]
+    onStarted: { write(payload); payload = ""; stdinEnabled = false }
+    stderr: StdioCollector { id: saveErr; waitForEnd: true }
     onExited: function(code) {
-      root.status = code === 0 ? "Saved to ~/.config/hypr/monitors.lua" : "Couldn't write " + root.configPath
+      root.status = code === 0 ? "Saved to ~/.config/hypr/monitors.lua"
+        : (saveErr.text.trim() || "Couldn't write " + root.configPath)
     }
   }
 
@@ -303,6 +354,7 @@ Panel {
           spacing: Style.space(14)
 
           Text {
+            textFormat: Text.PlainText
             text: "󰍺"
             color: root.fg
             font.family: root.font
@@ -314,6 +366,7 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(2)
             Text {
+              textFormat: Text.PlainText
               text: "Displays"
               color: root.fg
               font.family: root.font
@@ -321,6 +374,7 @@ Panel {
               font.bold: true
             }
             Text {
+              textFormat: Text.PlainText
               text: Model.summary(root.edit).toUpperCase()
               color: Qt.darker(root.fg, 1.4)
               font.family: root.font
@@ -396,6 +450,7 @@ Panel {
                 width: parent.width - Style.space(8)
                 spacing: 1
                 Text {
+                  textFormat: Text.PlainText
                   width: parent.width
                   horizontalAlignment: Text.AlignHCenter
                   text: (tile.modelData.internal ? "󰌢 " : "󰍹 ") + tile.modelData.name
@@ -406,6 +461,7 @@ Panel {
                   elide: Text.ElideRight
                 }
                 Text {
+                  textFormat: Text.PlainText
                   width: parent.width
                   horizontalAlignment: Text.AlignHCenter
                   text: tile.modelData.width + "×" + tile.modelData.height
@@ -446,6 +502,7 @@ Panel {
           }
 
           Text {
+            textFormat: Text.PlainText
             anchors.bottom: parent.bottom
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottomMargin: Style.space(4)
@@ -505,6 +562,7 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(2)
               Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 text: root.selected ? root.selected.label : ""
                 color: root.fg
@@ -514,6 +572,7 @@ Panel {
                 elide: Text.ElideRight
               }
               Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 text: root.selected ? root.selected.name + (root.selected.desc ? "  ·  " + root.selected.desc : "") : ""
                 color: Qt.darker(root.fg, 1.5)
@@ -649,6 +708,7 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(2)
             Text {
+              textFormat: Text.PlainText
               text: "Auto-apply saved layouts"
               color: root.fg
               font.family: root.font
@@ -656,6 +716,7 @@ Panel {
               font.bold: true
             }
             Text {
+              textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.Wrap
               text: (root.setupProfile
@@ -709,8 +770,49 @@ Panel {
           }
         }
 
+        Item {
+          width: parent.width
+          implicitHeight: Math.max(configInfo.implicitHeight, configSwitch.implicitHeight)
+
+          Column {
+            id: configInfo
+            anchors.left: parent.left
+            anchors.right: configSwitch.left
+            anchors.rightMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(2)
+            Text {
+              textFormat: Text.PlainText
+              text: "Save to monitors.lua"
+              color: root.fg
+              font.family: root.font
+              font.pixelSize: Style.font.body
+              font.bold: true
+            }
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.Wrap
+              text: "When on, Keep changes also writes a marked block in ~/.config/hypr/monitors.lua (with a backup), so the layout survives a restart."
+              color: Qt.darker(root.fg, 1.5)
+              font.family: root.font
+              font.pixelSize: Style.font.caption
+            }
+          }
+
+          ToggleSwitch {
+            id: configSwitch
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            foreground: root.fg
+            checked: root.saveToConfig
+            onToggled: root.setSaveToConfig(!root.saveToConfig)
+          }
+        }
+
         // ---------- Status + actions ----------
         Text {
+          textFormat: Text.PlainText
           visible: text !== ""
           width: parent.width
           wrapMode: Text.Wrap

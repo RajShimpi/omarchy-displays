@@ -11,6 +11,7 @@ Item {
   id: root
 
   readonly property string profilesPath: Quickshell.env("HOME") + "/.config/omarchy/display-profiles.json"
+  readonly property string storeScript: Qt.resolvedUrl("scripts/displays-store").toString().replace(/^file:\/\//, "")
   property var store: Model.parseProfiles("")
   property int attempts: 0
 
@@ -28,6 +29,7 @@ Item {
       var n = String(event.name)
       if (n.indexOf("monitoradded") === 0 || n.indexOf("monitorremoved") === 0) {
         root.attempts = 0
+        if (!tightenProc.running) tightenProc.running = true
         // Let Hyprland and Omarchy's own monitor watcher settle first.
         settle.interval = 1500
         settle.restart()
@@ -45,6 +47,9 @@ Item {
 
   Process { id: applyProc }
 
+  // Make files left by earlier versions private, on start and on every hotplug.
+  Process { id: tightenProc; command: [root.storeScript, "tighten"]; running: true }
+
   function check(raw) {
     if (!store.autoApply) return
     var live = Model.parseMonitors(raw)
@@ -55,7 +60,8 @@ Item {
     applyProc.command = ["hyprctl", "eval", Model.rules(want, false).join("\n")]
     applyProc.running = true
     if (attempts === 0)
-      Quickshell.execDetached(["omarchy-notification-send", "-g", "󰍺", "Display layout applied", profile.name])
+      // Fixed text: monitor names stay out of process arguments and markup.
+      Quickshell.execDetached(["omarchy-notification-send", "-g", "󰍺", "Display layout applied", "Restored the saved layout for these screens"])
     // Check once more: a late hotplug handler may still move a screen.
     if (++attempts < 2) { settle.interval = 2500; settle.restart() }
   }

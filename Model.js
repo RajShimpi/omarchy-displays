@@ -293,8 +293,16 @@ function refreshRates(m, res) {
 
 // ---- Lua ------------------------------------------------------------------
 
+// Monitor names and descriptions come from the screen itself (EDID), so they
+// are escaped: control characters (line breaks included) become spaces.
 function luaString(s) {
-  return '"' + String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, " ") + '"'
+  return '"' + String(s).replace(/[\x00-\x1f\x7f]/g, " ").replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"'
+}
+
+// Anything written into Lua outside a string has to be a plain finite number.
+function num(v, fallback) {
+  var n = Number(v)
+  return isFinite(n) ? n : fallback
 }
 
 // `byDesc` pins an external rule to the physical screen instead of the socket.
@@ -307,9 +315,9 @@ function rule(m, byDesc) {
     "output = " + luaString(output),
     "mode = " + luaString(m.width + "x" + m.height + "@" + Number(m.refresh).toFixed(2)),
     "position = " + luaString(m.x + "x" + m.y),
-    "scale = " + round2(m.scale)
+    "scale = " + round2(num(m.scale, 1))
   ]
-  if (m.transform) parts.push("transform = " + m.transform)
+  if (num(m.transform, 0)) parts.push("transform = " + Math.round(num(m.transform, 0)))
   if (m.mirror) parts.push("mirror = " + luaString(m.mirror))
   return "hl.monitor({ " + parts.join(", ") + " })"
 }
@@ -375,8 +383,10 @@ function withProfile(list, profile) {
     var p = profile.monitors[i]
     var m = byId[p.id]
     if (!m) return null
-    m.enabled = p.enabled; m.width = p.width; m.height = p.height; m.refresh = p.refresh
-    m.x = p.x; m.y = p.y; m.scale = p.scale; m.transform = p.transform
+    // The profile file can be edited by hand: take only values of the right type.
+    m.enabled = p.enabled === true
+    m.width = num(p.width, m.width); m.height = num(p.height, m.height); m.refresh = num(p.refresh, m.refresh)
+    m.x = num(p.x, m.x); m.y = num(p.y, m.y); m.scale = num(p.scale, m.scale); m.transform = num(p.transform, m.transform)
     m.mirror = p.mirrorId && byId[p.mirrorId] ? byId[p.mirrorId].name : ""
   }
   return out

@@ -2,10 +2,11 @@
   "schemaVersion": 1,
   "id": "techspawn.displays",
   "name": "Displays",
-  "version": "1.0.0",
-  "author": "Techspawn",
+  "version": "1.1.0",
+  "author": "Raj Shimpi",
   "license": "MIT",
   "description": "Arrange and configure external monitors (side, resolution, refresh, scale, rotation, mirroring) with apply-and-revert, and auto-apply a saved layout per monitor setup when you plug in.",
+  "repository": "https://github.com/RajShimpi/omarchy-displays",
   "kinds": [
     "bar-widget",
     "service"
@@ -19,6 +20,12 @@
     "description": "Arrange monitors, set resolution, refresh, scale, rotation and mirroring",
     "category": "System",
     "allowMultiple": false,
-    "defaultSection": "right"
+    "defaultSection": "right",
+    "aliases": [
+      "monitor",
+      "monitors",
+      "screen",
+      "resolution"
+    ]
   }
 }
