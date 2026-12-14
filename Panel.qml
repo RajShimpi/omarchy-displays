@@ -19,8 +19,8 @@ import "Model.js" as Model
 // this panel last saw.
 Panel {
   id: root
-  moduleName: "techspawn.displays"
-  ipcTarget: "techspawn.displays"
+  moduleName: "rajshimpi.displays"
+  ipcTarget: "rajshimpi.displays"
   manageIpc: true
 
   readonly property string storeScript: Qt.resolvedUrl("scripts/displays-store").toString().replace(/^file:\/\//, "")
@@ -52,6 +52,26 @@ Panel {
   property bool saveRequested: false
   // The layout to run once the hyprctl eval under way has finished.
   property string queuedLua: ""
+  // A preview belongs to the screens it was made for and to the layout that
+  // Hyprland reported once it had settled. Keep saves exactly that layout;
+  // Revert puts the snapshot back only onto those same screens.
+  property string previewKey: ""   // Model.setupKey of the screens at Apply
+  property var confirmed: null     // the layout read back after the Apply
+  // "keep" or "revert" was asked for: decided once a fresh read is in.
+  property string pending: ""
+  property string revertWhy: ""
+  // From Apply until Keep or Revert is done this panel holds a marker, taken
+  // and given back through the helper. Service.qml and the panels of other
+  // bars see it and send nothing to Hyprland meanwhile. `marking`: being taken.
+  readonly property string panelId: Math.random().toString(36).slice(2, 12) + Date.now().toString(36)
+  property bool marking: false
+  property bool marked: false
+  // The marker counts for 60 s from when it was asked for. Nothing is sent to
+  // Hyprland later than 40 s after that, so the last eval (two of at most 8 s
+  // each, if one has to wait for the other) is over before the marker is.
+  property double markAsked: 0
+  readonly property int sendWithin: 40000
+  readonly property string screensChanged: "The screens changed while you were deciding. Nothing was saved, and the earlier layout was not put back."
   property string selectedName: ""
   property string status: ""
 
@@ -89,7 +109,13 @@ Panel {
     }
     storeStale = false
     var ok = loaded(raw)
-    if (ok && !applyProc.running && !settleTimer.running && queuedLua === "") settled = true
+    // Plugged in or out since Apply: the preview is over, whatever was clicked.
+    if (ok && confirming && Model.setupKey(live) !== previewKey) endPreview(screensChanged)
+    if (ok && !marking && !applyProc.running && !settleTimer.running && queuedLua === "") {
+      if (confirming && !settled) confirmed = Model.clone(live)
+      settled = true
+    }
+    if (pending !== "") decided(ok)
     if (!saveRequested) return
     saveRequested = false
     if (ok) saveProfile("Saved the layout for this setup.")
@@ -206,45 +232,148 @@ Panel {
       queuedLua = ""
       Qt.callLater(run, lua)
     } else {
+      // Nothing more goes to Hyprland from here: the marker is given back.
+      if (!confirming) unmark()
       settleTimer.restart()
     }
   }
 
   function apply() {
-    if (!dirty || applyProc.running) return
-    if (!confirming) snapshot = Model.clone(live)
+    if (!dirty || applyProc.running || marking || pending !== "") return
+    var first = !confirming
+    if (!first && Model.setupKey(live) !== previewKey) {
+      endPreview(screensChanged)
+      return
+    }
+    if (first) {
+      snapshot = Model.clone(live)
+      previewKey = Model.setupKey(live)
+    }
     settled = false
-    run(Model.rules(edit, false).join("\n"))
+    confirmed = null
     countdown = confirmSeconds
+    revertWhy = ""
     status = ""
+    // The marker first, then the layout: Service.qml takes the same marker
+    // before it applies a saved layout, so the two never run side by side.
+    marking = true
+    markAsked = Date.now()
+    var lua = Model.rules(edit, false).join("\n")
+    enqueue("preview", JSON.stringify({ id: panelId }), "", function() {
+      root.marking = false
+      root.marked = true
+      if (root.confirming) root.run(lua)
+      else if (!applyProc.running && root.queuedLua === "") root.unmark()
+    }, function(why) {
+      // No marker, no preview: nothing was sent to Hyprland.
+      root.marking = false
+      why = "Not applied: " + why.replace(/\.$/, "") + "."
+      if (first) {
+        root.snapshot = null
+        root.countdown = 0
+        root.status = why
+      } else {
+        // The layout of the Apply before this one is still on screen, under the marker taken then.
+        root.revert(why + " Went back to the previous layout.")
+      }
+    })
   }
 
+  // Keep and Revert are decided on what the screens are when they are asked
+  // for, so each reads first; decided() runs when that read is in.
   function revert(why) {
     if (!snapshot) { edit = Model.clone(live); return }
-    var back = snapshot
-    snapshot = null
-    countdown = 0
-    edit = Model.clone(back)
-    run(Model.rules(back, false).join("\n"))
-    status = why || "Reverted."
+    if (why) revertWhy = why
+    if (pending !== "") return
+    pending = "revert"
+    refresh()
   }
 
   function keep() {
-    if (!confirming || !settled) return
+    if (!confirming || !settled || !confirmed || pending !== "") return
+    pending = "keep"
+    refresh()
+  }
+
+  // `ok`: the read that was waited for came back.
+  function decided(ok) {
+    var what = pending
+    pending = ""
+    if (!confirming) return
+    var late = Date.now() - markAsked >= sendWithin
+    if (!ok) {
+      // Not known what is plugged in now: nothing is saved, nothing is put back.
+      // Revert is asked again by the countdown timer, a second from now.
+      if (what === "keep") {
+        status = "Couldn't read the displays, so nothing was saved."
+      } else if (!late) {
+        status = "Couldn't read the displays, so the earlier layout is not back yet. Trying again."
+        countdown = 0
+      } else {
+        endPreview("Couldn't read the displays, so the earlier layout was not put back.")
+      }
+      return
+    }
+    // The screens this preview was made for, and no others. (readDone() has
+    // ended the preview already when they differ; neither relies on the other.)
+    if (Model.setupKey(live) !== previewKey) {
+      endPreview(screensChanged)
+      return
+    }
+    if (what === "revert" && late) {
+      endPreview("Too much time has passed since Apply, so the earlier layout was not put back.")
+      return
+    }
+    // The layout that was read back after Apply, and no other.
+    if (what === "keep" && Model.layoutKey(live) !== Model.layoutKey(confirmed)) {
+      endPreview("The layout was changed by something else while you were deciding. Nothing was saved.")
+      return
+    }
+    var kept = confirmed, key = previewKey, back = snapshot
     snapshot = null
+    confirmed = null
     countdown = 0
-    saveProfile(saveToConfig ? "" : "Kept. monitors.lua was not changed.")
-    if (saveToConfig)
-      enqueue("save", Model.configBlock(live) + "\n", "Saved to ~/.config/hypr/monitors.lua")
+    if (what === "keep") {
+      // Exactly the layout that was confirmed, under the screens it was made for.
+      change({ save: { key: key, profile: Model.profileFrom(kept) } }, saveToConfig ? "" : "Kept. monitors.lua was not changed.")
+      if (saveToConfig)
+        enqueue("save", Model.configBlock(kept) + "\n", "Saved to ~/.config/hypr/monitors.lua")
+      // The marker goes after the save: the service finds the layout already saved.
+      unmark()
+    } else {
+      edit = Model.clone(back)
+      run(Model.rules(back, false).join("\n"))
+      status = revertWhy || "Reverted."
+    }
+  }
+
+  // The preview is over without Keep or Revert: nothing is saved and nothing is put back.
+  function endPreview(why) {
+    snapshot = null
+    confirmed = null
+    countdown = 0
+    pending = ""
+    edit = Model.clone(live)
+    status = why
+    // An eval still under way gives the marker back when it ends, in ran().
+    if (!applyProc.running && queuedLua === "") unmark()
+  }
+
+  // Gives the marker back. One that is never given back counts for 60 s at most.
+  function unmark() {
+    if (!marked) return
+    marked = false
+    enqueue("preview-end", JSON.stringify({ id: panelId }), "", null, function(why) {})
   }
 
   // ---- saved layouts and monitors.lua (Service.qml applies the layouts on hotplug) ----
 
   // One run of the helper at a time, in the order asked. The data goes over
   // stdin: monitor descriptions can carry serial numbers. `done` is shown once
-  // that run has succeeded, never before.
-  function enqueue(command, input, done) {
-    jobs = jobs.concat([{ command: command, input: input, done: done }])
+  // that run has succeeded, never before; then `then` is called. A run that
+  // fails calls `fail` with the reason, or reports it and drops what waits.
+  function enqueue(command, input, done, then, fail) {
+    jobs = jobs.concat([{ command: command, input: input, done: done, then: then || null, fail: fail || null }])
     runJobs()
   }
 
@@ -253,7 +382,7 @@ Panel {
     var job = jobs[0]
     jobs = jobs.slice(1)
     storeBusy = true
-    storeProc.done = job.done
+    storeProc.job = job
     storeProc.input = job.input
     storeProc.command = [storeScript, job.command]
     storeProc.stdinEnabled = true
@@ -264,13 +393,22 @@ Panel {
   function stored(code) {
     if (!storeBusy || storeProc.running) return
     storeBusy = false
+    var job = storeProc.job
+    storeProc.job = null
     if (code === 0) {
-      if (storeProc.done !== "") status = storeProc.done
+      if (job.done !== "") status = job.done
+      if (job.then) job.then()
     } else {
-      // What is still waiting came from the same click; it is not written on top of a failure.
-      jobs = []
       var why = storeErr.text.trim().split("\n").pop().replace(/^displays-store: /, "").slice(0, 300)
-      status = code > 0 && why !== "" ? "Not saved: " + why : "Not saved: the helper script did not run to the end."
+      if (code <= 0 || why === "") why = "the helper script did not run to the end."
+      if (job.fail) {
+        job.fail(why)
+      } else {
+        // What is still waiting came from the same click; it is not written on top of a failure.
+        // The marker's own runs stay: they change no saved layout.
+        jobs = jobs.filter(function(j) { return j.fail !== null })
+        status = "Not saved: " + why
+      }
     }
     // Show what is on disk now.
     storeStale = true
@@ -345,7 +483,7 @@ Panel {
   Process {
     id: storeProc
     property string input: ""
-    property string done: ""
+    property var job: null
     // Closing stdin after the write tells the script the data is complete.
     onStarted: { storeErr.reset(); write(input); input = ""; stdinEnabled = false }
     stderr: CappedText { id: storeErr; limit: 4096 }
@@ -370,7 +508,7 @@ Panel {
     repeat: true
     running: root.confirming
     onTriggered: {
-      root.countdown -= 1
+      if (root.countdown > 0) root.countdown -= 1
       if (root.countdown <= 0) root.revert()
     }
   }
@@ -897,7 +1035,7 @@ Panel {
           width: parent.width
           wrapMode: Text.Wrap
           text: root.confirming
-            ? "Keep these display settings? Reverting in " + root.countdown + " s."
+            ? (root.status !== "" ? root.status + " " : "") + "Keep these display settings? Reverting in " + root.countdown + " s."
             : root.status
           color: root.confirming ? Commons.Color.accent : Qt.darker(root.fg, 1.3)
           font.family: root.font

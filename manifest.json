@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "id": "techspawn.displays",
+  "id": "rajshimpi.displays",
   "name": "Displays",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "author": "Raj Shimpi",
   "license": "MIT",
   "description": "Arrange and configure external monitors (side, resolution, refresh, scale, rotation, mirroring) with apply-and-revert, and auto-apply a saved layout per monitor setup when you plug in.",

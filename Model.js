@@ -42,7 +42,7 @@ function parseModes(list) {
 }
 
 // What `displays-store read` printed, or null when it cannot be used:
-// { monitors, store: { autoApply, writeConfig, profiles }, block, problem }.
+// { monitors, store: { autoApply, writeConfig, profiles }, block, preview, problem }.
 // The text is at most 256 KiB (CappedText), so parsing it is bounded too.
 function parseRead(text) {
   var d
@@ -60,6 +60,7 @@ function parseRead(text) {
     monitors: monitors,
     store: store,
     block: d.block === true,
+    preview: d.preview === true,
     problem: typeof d.problem === "string" ? d.problem.slice(0, 300) : ""
   }
 }

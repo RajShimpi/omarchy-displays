@@ -4,7 +4,7 @@ Arrange and configure monitors from the Omarchy bar: which side each screen
 sits on, resolution, refresh rate, scale, rotation and mirroring, with
 apply-and-revert and a saved layout for each set of screens.
 
-Plugin id: `techspawn.displays`
+Plugin id: `rajshimpi.displays`
 
 ## What it does
 
@@ -19,12 +19,17 @@ Plugin id: `techspawn.displays`
   **Keep changes**. Keep changes becomes available once the new layout has
   been read back from Hyprland (usually under a second). If Hyprland refuses
   the layout, the panel says so and goes back to the previous one.
+- Keep changes saves the layout that was read back, for the screens that were
+  connected at Apply. If a screen is plugged in or out before you decide,
+  nothing is saved and the earlier layout is not put back onto the new set of
+  screens; the panel says so (see **Previews and hotplug**).
 - **Saved layouts:** Keep changes (or **Save this setup**) remembers the layout
   for exactly the screens that are connected. While **Auto-apply saved
   layouts** is on (the default), plugging a screen in or out applies the layout
   saved for that set, with a notification. There is no revert countdown for an
   auto-applied layout, and nothing is applied until you have saved one.
-  **Forget this setup** deletes it.
+  Nothing is auto-applied while a panel waits for Keep changes or Revert; it
+  happens right after. **Forget this setup** deletes it.
 - **Save to monitors.lua** (off until you switch it on): Keep changes also
   writes the layout into `~/.config/hypr/monitors.lua`, so it survives a
   restart.
@@ -60,6 +65,21 @@ panel.
   or `display-profiles.json` is never replaced by a regular file. The plugin's
   own backup copies are replaced by name: a link in their place is replaced,
   not followed.
+- One preview at a time. While one panel waits for Keep changes or Revert,
+  **Apply** in the panel of another bar is refused with a message. If the
+  shell is killed while a panel waits, that stays so for up to 60 s, and
+  auto-apply waits as long.
+- For each plug or unplug the service waits for a pending preview at most 40
+  times, 2 s apart. If a preview is still pending after that (Apply clicked
+  again and again), no layout is auto-applied for that plug.
+- Keep changes and Revert check the screens when you click. A screen pulled
+  out in the instant between that check and the command to Hyprland is not
+  noticed until the next check.
+- Only this plugin's panels and service wait for each other. A layout changed
+  by anything else during a preview (`hyprctl` in a terminal, Omarchy's own
+  display panel, a config reload) is not held back: Keep changes then saves
+  nothing, and Revert still puts the earlier layout back if the screens are
+  the same.
 - At most 16 screens, 256 modes for a screen, 64 saved layouts, and 256 KiB
   for `monitors.lua` or `display-profiles.json`. Beyond that the plugin
   refuses, with a message, instead of working on part of the data.
@@ -72,24 +92,25 @@ omarchy plugin add https://github.com/RajShimpi/omarchy-displays --enable
 
 This puts the monitor icon in the right section of the bar and starts the
 auto-apply service. Moving the icon is optional, for example
-`omarchy bar move techspawn.displays --section left`.
+`omarchy bar move rajshimpi.displays --section left`.
 
 ## Remove
 
 ```bash
 # 1. Take the plugin's block out of monitors.lua. Does nothing if there is none.
-~/.config/omarchy/plugins/techspawn.displays/scripts/displays-store remove
+~/.config/omarchy/plugins/rajshimpi.displays/scripts/displays-store remove
 # 2. Remove the plugin.
-omarchy plugin remove techspawn.displays
+omarchy plugin remove rajshimpi.displays
 # 3. Remove what it saved, backups included.
 rm -f ~/.config/omarchy/display-profiles.json \
   ~/.config/hypr/monitors.lua.bak.displays ~/.config/hypr/monitors.lua.orig.displays \
-  ~/.config/hypr/.techspawn.displays-* ~/.config/omarchy/.techspawn.displays-* \
-  "$XDG_RUNTIME_DIR/techspawn.displays.lock"
+  ~/.config/hypr/.rajshimpi.displays-* ~/.config/omarchy/.rajshimpi.displays-* \
+  "$XDG_RUNTIME_DIR/rajshimpi.displays.lock" "$XDG_RUNTIME_DIR/rajshimpi.displays.preview" \
+  "$XDG_RUNTIME_DIR"/.rajshimpi.displays-*
 ```
 
-Step 1 removes only the lines from `-- >>> techspawn.displays` to
-`-- <<< techspawn.displays` and the empty line the plugin put in front of them,
+Step 1 removes only the lines from `-- >>> rajshimpi.displays` to
+`-- <<< rajshimpi.displays` and the empty line the plugin put in front of them,
 the same careful way the block was written (see Files). It first copies
 `monitors.lua` to `monitors.lua.bak.displays`, so look at `monitors.lua` before
 step 3 deletes that copy. If the two marker lines are not both there, in that
@@ -103,8 +124,15 @@ There is no settings file to edit. The two switches in the panel are stored,
 with the saved layouts, in `~/.config/omarchy/display-profiles.json`
 (`autoApply` and `writeConfig`).
 
-If `monitors.lua` already contains this plugin's block (from version 1.0.0),
-**Save to monitors.lua** starts switched on.
+If `monitors.lua` already contains this plugin's block and no choice is
+stored (for example after `display-profiles.json` was deleted), **Save to
+monitors.lua** starts switched on.
+
+Versions before 1.1.2 had another plugin id and marked their block in
+`monitors.lua` with that id. This version does not recognise such a block: it
+does not replace it, and `displays-store remove` does not take it out. If you
+used one of those versions with Save to monitors.lua on, delete the old block
+in an editor, from its `-- >>>` line to its `-- <<<` line.
 
 ## Files
 
@@ -114,11 +142,12 @@ If `monitors.lua` already contains this plugin's block (from version 1.0.0),
 | `~/.config/hypr/monitors.lua` | Read to see whether the plugin's block is there. Written **only** with "Save to monitors.lua" on, when you click Keep changes, and by `displays-store remove`. Created with mode 0600 if it did not exist; otherwise its mode is kept. |
 | `~/.config/hypr/monitors.lua.bak.displays` | `monitors.lua` as it was before the last change by the plugin. Mode 0600. |
 | `~/.config/hypr/monitors.lua.orig.displays` | `monitors.lua` as it was before the block was first added. Mode 0600, never overwritten. |
-| `$XDG_RUNTIME_DIR/techspawn.displays.lock` | Empty lock file, so only one run replaces files at a time. Mode 0600, only ever opened read-only, gone after logout. |
-| `.techspawn.displays-…` beside the two files above | The new version of a file until it is renamed into place. Left behind only by an interrupted run; a later run removes it once it is a minute old. |
+| `$XDG_RUNTIME_DIR/rajshimpi.displays.lock` | Empty lock file, so only one run replaces files at a time. Mode 0600, only ever opened read-only, gone after logout. |
+| `$XDG_RUNTIME_DIR/rajshimpi.displays.preview` | The marker (see **Previews and hotplug**): a random id of the panel or the service that holds it and the time it ends. No monitor data. Mode 0600, gone after logout. |
+| `.rajshimpi.displays-…` beside the files above | The new version of a file until it is renamed into place. Left behind only by an interrupted run; a later run removes it once it is a minute old. |
 
-Only the lines between `-- >>> techspawn.displays` and
-`-- <<< techspawn.displays` are replaced. Everything else and the file's
+Only the lines between `-- >>> rajshimpi.displays` and
+`-- <<< rajshimpi.displays` are replaced. Everything else and the file's
 permissions are kept. The block names external screens by description
 (`desc:…`) and the built-in screen by connector.
 
@@ -157,11 +186,51 @@ interrupted run leaves `monitors.lua` whole: as it was, or already replaced.
 copies). Each change from the panel is laid over the file as it is on disk at
 that moment, so two bars, or an edit of your own, do not undo each other. A
 file that is not valid is never overwritten. A panel reads the file when it
-is opened, after each of its own saves and when the screens change; it does
-not watch the file.
+is opened, after each of its own saves, when the screens change and before
+Keep changes or Revert; it does not watch the file.
 
 Files written by earlier versions are made private (0600) when the shell
 starts, when a screen is plugged in or out, and on every save.
+
+### Previews and hotplug
+
+A preview is the layout on screen between **Apply** and Keep changes or
+Revert. Plugging a screen in or out during that time must neither change what
+gets saved nor let two layouts be sent to Hyprland at once.
+
+- At Apply the panel notes which screens are connected. Once the layout has
+  settled it notes the layout Hyprland reports. Keep changes saves that noted
+  layout, for those noted screens, and nothing else.
+- Keep changes and Revert (the button, or the countdown running out) read the
+  screens again first. If the set of screens is no longer the one noted at
+  Apply, the preview is over: nothing is saved, the earlier layout is **not**
+  sent to the new set of screens, and the panel says "The screens changed
+  while you were deciding". The same happens as soon as the panel hears of a
+  plug or unplug, without a click.
+- If the screens are the same but the layout is no longer the one noted, Keep
+  changes saves nothing and says so.
+- If the screens cannot be read, Keep changes saves nothing. Revert tries
+  again a second later, until 40 s after Apply; then it gives up with a
+  message and the previewed layout stays, unsaved.
+- From Apply until Keep changes or Revert is done, the panel holds the marker
+  `$XDG_RUNTIME_DIR/rajshimpi.displays.preview`. It is taken with
+  `displays-store preview` before the layout is sent and given back with
+  `displays-store preview-end`. The helper hands it to one holder at a time
+  and writes it the same way as the other files (steps 3 to 7 above, decided
+  on the file as it is under the lock).
+- The service takes the same marker before it applies a saved layout and
+  gives it back when its `hyprctl eval` has ended. While a panel holds the
+  marker the service is refused, sends nothing and looks again 2 s later. A
+  panel that clicks Apply while the service holds it is refused with a
+  message. If the marker cannot be taken for any other reason, nothing is
+  sent to Hyprland either.
+- A panel's marker counts for 60 s from Apply at most, the service's for 20 s,
+  so one that is never given back (the shell was killed) holds nobody up for
+  longer. A marker that claims more time than that is not believed. Neither
+  sends anything late: a panel starts no `hyprctl eval` later than 48 s after
+  it asked for the marker (40 s, and up to 8 s more if its previous one is
+  still running), the service none later than 10 s after, and a
+  `hyprctl eval` ends within 8 s.
 
 ## Commands it runs and dependencies
 

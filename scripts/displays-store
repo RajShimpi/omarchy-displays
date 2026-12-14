@@ -10,6 +10,14 @@ Data arrives on stdin, never in arguments.
   displays-store profiles   all saved layouts, JSON (stdin) -> display-profiles.json
                             (replaces the whole file; the panel uses update)
   displays-store tighten    make the plugin's own files private
+  displays-store preview    take the marker before sending a layout to Hyprland, JSON (stdin)
+  displays-store preview-end   give the marker back, JSON (stdin)
+
+The marker is $XDG_RUNTIME_DIR/rajshimpi.displays.preview. A panel holds it from
+Apply until Keep or Revert is done, the service while it applies a saved layout;
+`preview` is refused while someone else holds it, and `read` says whether it is
+held. It counts for 60 s at most (20 s for the service), so one that is never
+given back cannot hold anybody up for longer.
 
 Time. A run is ended after 8 s, whatever it is doing and whoever started it:
 setting that alarm is the first thing this script does. hyprctl runs under
@@ -26,7 +34,7 @@ display-profiles.json is one, or the directory it is in, the command says so
 and stops. A file is replaced by writing the new one beside it and renaming
 that into place.
 
-The lock ($XDG_RUNTIME_DIR/techspawn.displays.lock, never opened for writing)
+The lock ($XDG_RUNTIME_DIR/rajshimpi.displays.lock, never opened for writing)
 is held only while the file is read once more and the finished temporary
 files are renamed into place. Reading, checking and writing the new files out
 happen before it is taken; only when another run changed the file in between
@@ -51,14 +59,17 @@ MONITORS = "monitors.lua"                # in HYPR
 BACKUP = MONITORS + ".bak.displays"      # monitors.lua as it was before the last change
 ORIGINAL = MONITORS + ".orig.displays"   # monitors.lua as it was before the block was first added
 PROFILES = "display-profiles.json"       # in OMARCHY
-LOCK = "techspawn.displays.lock"         # in $XDG_RUNTIME_DIR
-BEGIN_TAG = b"-- >>> techspawn.displays"
-END_TAG = b"-- <<< techspawn.displays"
+LOCK = "rajshimpi.displays.lock"         # in $XDG_RUNTIME_DIR
+PREVIEW = "rajshimpi.displays.preview"   # in $XDG_RUNTIME_DIR: the marker, see preview()
+BEGIN_TAG = b"-- >>> rajshimpi.displays"
+END_TAG = b"-- <<< rajshimpi.displays"
 BEGIN = BEGIN_TAG + b" (managed by the Displays bar panel; edits here are overwritten)"
-TEMP = ".techspawn.displays-"            # temporary files, beside the file they replace
+TEMP = ".rajshimpi.displays-"            # temporary files, beside the file they replace
 
 LOCK_SECONDS = 3         # waiting for another run to give the lock back
 HYPRCTL_SECONDS = 4      # waiting for hyprctl to answer
+PREVIEW_SECONDS = 60     # a panel's marker counts this long at most (its countdown is 15 s)
+AUTO_SECONDS = 20        # the service's marker: it sends within 10 s, and that eval is over after 8 s
 STALE_SECONDS = 60       # a temporary file this old belongs to no run: every run ends within DEADLINE
 LIMIT = 256 * 1024       # bytes: any file, stdin, what hyprctl prints, what this prints
 MAX_SCREENS = 16
@@ -76,6 +87,7 @@ RULE = re.compile(
     rb'mode = "\d+x\d+@\d+\.\d\d", position = "-?\d+x-?\d+", scale = \d+(?:\.\d+)?'
     rb'(?:, transform = [0-7])?(?:, mirror = ' + STRING + rb')?) \}\)')
 MODE = re.compile(r'\d{1,6}x\d{1,6}@\d{1,4}(?:\.\d{1,6})?Hz')
+ID = re.compile(r'[a-z0-9]{1,32}')
 
 Folder = collections.namedtuple("Folder", "path fd")
 
@@ -110,10 +122,16 @@ def folder(path, create=False):
     return Folder(path, fd)
 
 
+def runtime():
+    path = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not os.path.isabs(path):
+        raise Refused("XDG_RUNTIME_DIR is not set")
+    return path
+
+
 def lock():
     """Take the plugin's lock, or give up after LOCK_SECONDS. Closing the descriptor gives it back."""
-    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-    place = folder(runtime) if os.path.isabs(runtime) else None
+    place = folder(runtime())
     if not place:
         raise Refused("XDG_RUNTIME_DIR is not set")
     try:
@@ -122,7 +140,7 @@ def lock():
                      dir_fd=place.fd)
         st = os.fstat(fd)
     except OSError as error:
-        raise Refused("cannot open %s in %s: %s" % (LOCK, runtime, error.strerror))
+        raise Refused("cannot open %s in %s: %s" % (LOCK, place.path, error.strerror))
     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
         raise Refused(LOCK + " is not a regular file of yours")
     deadline = time.monotonic() + LOCK_SECONDS
@@ -138,7 +156,10 @@ def lock():
 
 def tighten():
     """chmod 600 what earlier versions left behind, and clear up after runs that were interrupted."""
-    for path, names, legacy in ((OMARCHY, (PROFILES,), PROFILES + ".tmp"), (HYPR, (BACKUP, ORIGINAL), None)):
+    places = [(OMARCHY, (PROFILES,), PROFILES + ".tmp"), (HYPR, (BACKUP, ORIGINAL), None)]
+    if os.path.isabs(os.environ.get("XDG_RUNTIME_DIR", "")):
+        places.append((os.environ["XDG_RUNTIME_DIR"], (), None))
+    for path, names, legacy in places:
         try:
             place = folder(path)
         except (Refused, OSError):
@@ -307,7 +328,7 @@ def block(lines):
         return None
     if len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]:
         return begins[0], ends[0]
-    raise Refused("the techspawn.displays markers in monitors.lua are damaged; fix or remove them first")
+    raise Refused("the rajshimpi.displays markers in monitors.lua are damaged; fix or remove them first")
 
 
 def save(text):
@@ -450,6 +471,56 @@ def profiles(text):
     change(OMARCHY, PROFILES, lambda place, old, mode: [] if new == old else [(PROFILES, new, 0o600, False)])
 
 
+# ---- the marker: who may send a layout to Hyprland right now ----
+
+def pending(old):
+    """The marker that counts at this moment, {"id", "until", "auto"}, or None. `old`: the file's bytes."""
+    try:
+        entry = json.loads(old) if old else None
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not ID.fullmatch(entry["id"]):
+        return None
+    until, auto, now = entry.get("until"), entry.get("auto") is True, time.time()
+    # A time, in seconds. One that would count for longer than any can (the clock was moved,
+    # the file edited) is not believed.
+    if type(until) is not int or not now < until <= now + (AUTO_SECONDS if auto else PREVIEW_SECONDS):
+        return None
+    return {"id": entry["id"], "until": until, "auto": auto}
+
+
+def preview(text, begin):
+    """Take the marker ({"id": who}, with "auto": true from the service) or give it back ({"id": who}).
+
+    Only one holds it at a time: taking it is refused while it is someone else's. That is
+    decided on the file as it is under the lock, see change().
+    """
+    try:
+        wanted = json.loads(text)
+    except (ValueError, RecursionError):
+        wanted = None
+    if not isinstance(wanted, dict) or not isinstance(wanted.get("id"), str) or not ID.fullmatch(wanted["id"]):
+        raise Refused("not a preview")
+    auto = wanted.get("auto") is True
+
+    def plan(place, old, mode):
+        held = pending(old)
+        if not begin:
+            return [(PREVIEW, encode({}), 0o600, False)] if held and held["id"] == wanted["id"] else []
+        if held and held["id"] != wanted["id"]:
+            raise Refused("a saved layout is being put in place just now; try again" if held["auto"]
+                          else "another Displays panel is waiting for Keep or Revert")
+        seconds = AUTO_SECONDS if auto else PREVIEW_SECONDS
+        return [(PREVIEW, encode({"id": wanted["id"], "until": int(time.time()) + seconds, "auto": auto}),
+                 0o600, False)]
+
+    place = folder(runtime())
+    if not place:
+        raise Refused("XDG_RUNTIME_DIR is not a folder")
+    os.close(place.fd)
+    change(runtime(), PREVIEW, plan, create=False)
+
+
 # ---- reading, for the panel and the service ----
 
 def screens():
@@ -519,7 +590,7 @@ def screens():
 def report():
     """One bounded answer for the panel. It changes nothing and takes no lock."""
     out = {"monitors": screens(), "autoApply": True, "writeConfig": None, "block": False,
-           "profiles": {}, "problem": ""}
+           "preview": False, "profiles": {}, "problem": ""}
     # A saved-layouts file that cannot be used is said in `problem`; the screens are still shown.
     try:
         omarchy = folder(OMARCHY)
@@ -542,6 +613,13 @@ def report():
         out["block"] = text is not None and any(line.startswith(BEGIN_TAG) for line in text.split(b"\n"))
     except (Refused, OSError):
         pass
+    # Whether the marker is held, as it is at this moment. One that cannot be read counts as
+    # not held here: nobody can take it either (see preview()), so nothing is sent in that case.
+    try:
+        place = folder(runtime())
+        out["preview"] = bool(place and pending(read(place, PREVIEW)[0]))
+    except (Refused, OSError):
+        pass
     text = json.dumps(out, separators=(",", ":"), allow_nan=False) + "\n"  # ASCII only
     if len(text) > LIMIT:
         raise Refused("more than 256 KiB to report")
@@ -553,7 +631,8 @@ UNCHANGED = {"update": PROFILES, "profiles": PROFILES, "save": MONITORS, "remove
 
 def main(args):
     os.umask(0o077)
-    if len(args) != 1 or args[0] not in ("read", "update", "save", "remove", "profiles", "tighten"):
+    if len(args) != 1 or args[0] not in ("read", "update", "save", "remove", "profiles", "tighten",
+                                         "preview", "preview-end"):
         print(__doc__, file=sys.stderr)
         sys.exit(2)
     command = args[0]
@@ -562,7 +641,7 @@ def main(args):
             report()
             return
         text = b""
-        if command in ("update", "save", "profiles"):
+        if command in ("update", "save", "profiles", "preview", "preview-end"):
             text = sys.stdin.buffer.read(LIMIT + 1)
             if len(text) > LIMIT:
                 raise Refused("more than 256 KiB of input")
@@ -575,6 +654,8 @@ def main(args):
             remove()
         elif command == "profiles":
             profiles(text)
+        elif command in ("preview", "preview-end"):
+            preview(text, command == "preview")
     except (Refused, OSError) as error:
         why = str(error) if isinstance(error, Refused) \
             else "%s: %s" % (error.filename or command, error.strerror or error)
