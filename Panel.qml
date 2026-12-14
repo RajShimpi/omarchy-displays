@@ -182,12 +182,13 @@ Panel {
   // ---- apply / confirm / keep ----
 
   // One hyprctl eval at a time; a layout asked for meanwhile runs next.
+  // timeout ends it after 6 s (KILL 2 s later), whatever the timers below do.
   function run(lua) {
     if (applyProc.running) {
       queuedLua = lua
       return
     }
-    applyProc.command = ["hyprctl", "eval", lua]
+    applyProc.command = ["timeout", "--kill-after=2", "6", "hyprctl", "eval", lua]
     applyProc.running = true
   }
 
@@ -313,7 +314,7 @@ Panel {
     var lm = Model.find(live, m.name)
     if (!lm || !lm.enabled) return
     var s = Model.logicalSize(lm)
-    Quickshell.execDetached(["hyprctl", "dispatch",
+    Quickshell.execDetached(["timeout", "--kill-after=2", "5", "hyprctl", "dispatch",
       "hl.dsp.cursor.move({ x = " + Math.round(lm.x + s.w / 2) + ", y = " + Math.round(lm.y + s.h / 2) + " })"])
   }
 
@@ -353,8 +354,9 @@ Panel {
     onRunningChanged: if (!running) Qt.callLater(root.stored, -1)
   }
 
-  // None of these should take long. One that hangs is stopped, so the panel
-  // never waits on it forever; that counts as a failure like any other.
+  // None of these should take long, and each ends itself: the helper after
+  // 8 s, hyprctl through timeout. Should one still be there after 10 s it is
+  // stopped, so the panel never waits forever; that is a failure like any other.
   Timer { interval: 10000; running: readProc.running; onTriggered: readProc.running = false }
   Timer { interval: 10000; running: applyProc.running; onTriggered: applyProc.running = false }
   Timer { interval: 10000; running: storeProc.running; onTriggered: storeProc.running = false }

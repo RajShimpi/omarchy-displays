@@ -66,7 +66,7 @@ Item {
       if (code === 0 && !applyOut.overflow && (output === "" || output === "ok") && !root.notified) {
         root.notified = true
         // Fixed text: monitor names stay out of process arguments and markup.
-        Quickshell.execDetached(["omarchy-notification-send", "-g", "󰍺", "Display layout applied", "Restored the saved layout for these screens"])
+        Quickshell.execDetached(["timeout", "--kill-after=2", "5", "omarchy-notification-send", "-g", "󰍺", "Display layout applied", "Restored the saved layout for these screens"])
       }
       // Check once more: a late hotplug handler may still move a screen.
       if (++root.attempts < 2) { settle.interval = 2500; settle.restart() }
@@ -76,7 +76,8 @@ Item {
   // Make files left by earlier versions private, on start and on every hotplug.
   Process { id: tightenProc; command: [root.storeScript, "tighten"]; running: true }
 
-  // None of these should take long. One that hangs is stopped rather than waited on.
+  // None of these should take long, and each ends itself: the helper after 8 s,
+  // hyprctl through timeout. One still there after 10 s is stopped rather than waited on.
   Timer { interval: 10000; running: readProc.running; onTriggered: readProc.running = false }
   Timer { interval: 10000; running: applyProc.running; onTriggered: applyProc.running = false }
   Timer { interval: 10000; running: tightenProc.running; onTriggered: tightenProc.running = false }
@@ -88,7 +89,7 @@ Item {
     if (live.length === 0) return
     var want = Model.withProfile(live, Model.profileFor(got.store, Model.setupKey(live)))
     if (!want || Model.layoutKey(want) === Model.layoutKey(live)) return
-    applyProc.command = ["hyprctl", "eval", Model.rules(want, false).join("\n")]
+    applyProc.command = ["timeout", "--kill-after=2", "6", "hyprctl", "eval", Model.rules(want, false).join("\n")]
     applyProc.running = true
   }
 }

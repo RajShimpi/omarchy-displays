@@ -84,6 +84,7 @@ omarchy plugin remove techspawn.displays
 # 3. Remove what it saved, backups included.
 rm -f ~/.config/omarchy/display-profiles.json \
   ~/.config/hypr/monitors.lua.bak.displays ~/.config/hypr/monitors.lua.orig.displays \
+  ~/.config/hypr/.techspawn.displays-* ~/.config/omarchy/.techspawn.displays-* \
   "$XDG_RUNTIME_DIR/techspawn.displays.lock"
 ```
 
@@ -113,7 +114,8 @@ If `monitors.lua` already contains this plugin's block (from version 1.0.0),
 | `~/.config/hypr/monitors.lua` | Read to see whether the plugin's block is there. Written **only** with "Save to monitors.lua" on, when you click Keep changes, and by `displays-store remove`. Created with mode 0600 if it did not exist; otherwise its mode is kept. |
 | `~/.config/hypr/monitors.lua.bak.displays` | `monitors.lua` as it was before the last change by the plugin. Mode 0600. |
 | `~/.config/hypr/monitors.lua.orig.displays` | `monitors.lua` as it was before the block was first added. Mode 0600, never overwritten. |
-| `$XDG_RUNTIME_DIR/techspawn.displays.lock` | Empty lock file, so only one write runs at a time. Mode 0600, gone after logout. |
+| `$XDG_RUNTIME_DIR/techspawn.displays.lock` | Empty lock file, so only one run replaces files at a time. Mode 0600, only ever opened read-only, gone after logout. |
+| `.techspawn.displays-…` beside the two files above | The new version of a file until it is renamed into place. Left behind only by an interrupted run; a later run removes it once it is a minute old. |
 
 Only the lines between `-- >>> techspawn.displays` and
 `-- <<< techspawn.displays` are replaced. Everything else and the file's
@@ -127,31 +129,36 @@ symlinks** above), and never on more than 256 KiB.
 
 How `monitors.lua` is written:
 
-1. The helper takes the lock, or gives up after 3 s without writing.
-2. It reads `monitors.lua` itself, at that moment. A file that is a symlink,
-   is in a symlinked folder, is not a regular file of yours, is larger than
-   256 KiB, or has damaged markers is left alone, with a message in the panel.
-3. Every line of the new block has to be exactly one `hl.monitor({ ... })`
+1. Every line of the new block has to be exactly one `hl.monitor({ ... })`
    rule in the form the plugin writes; anything else is refused.
-4. The complete new file is written beside the old one, under a random name
-   that did not exist, and synced to disk.
-5. The two backup copies are written, the same way.
-6. `monitors.lua` is read once more. If something else changed it in the
-   meantime, nothing is replaced and the panel asks you to try again.
-7. The new file is renamed over the old one in one step, so there is never a
-   half-written `monitors.lua`. An interrupted run leaves the old file as it
-   was; its temporary file (`.techspawn.displays-…`) is removed by the next
-   run.
+2. The helper reads `monitors.lua` itself, at that moment. A file that is a
+   symlink, is in a symlinked folder, is not a regular file of yours, is
+   larger than 256 KiB, or has damaged markers is left alone, with a message
+   in the panel.
+3. The complete new file and the backup copies are written beside it, each
+   under a random name that did not exist, and synced to disk.
+4. Only now the helper takes the lock, or gives up after 3 s and removes what
+   it wrote in step 3.
+5. `monitors.lua` is read once more. If it changed in the meantime, steps 2
+   and 3 are done again on top of the change, this once under the lock. If it
+   then changes yet again, nothing is replaced and the panel asks you to try
+   again.
+6. The backups and then the new file are renamed into place, each in one
+   step, so there is never a half-written `monitors.lua`.
+7. The lock is released and the folder is synced.
 
-A run of the helper is ended after 8 s whatever it is doing, which also
-releases the lock.
+The lock is held only for steps 5 and 6. Its file is never opened for
+writing, no other process is started while it is held, and the descriptor is
+not passed on to any process. A run of the helper is ended after 8 s whatever
+it is doing and whoever started it, which also releases the lock. An
+interrupted run leaves `monitors.lua` whole: as it was, or already replaced.
 
-`display-profiles.json` is written the same way (steps 1, 2, 4, 6 and 7). Each
-change from the panel is laid over the file as it is on disk at that moment,
-so two bars, or an edit of your own, do not undo each other. A file that is
-not valid is never overwritten. A panel reads the file when it is opened,
-after each of its own saves and when the screens change; it does not watch
-the file.
+`display-profiles.json` is written the same way (steps 2 to 7, without backup
+copies). Each change from the panel is laid over the file as it is on disk at
+that moment, so two bars, or an edit of your own, do not undo each other. A
+file that is not valid is never overwritten. A panel reads the file when it
+is opened, after each of its own saves and when the screens change; it does
+not watch the file.
 
 Files written by earlier versions are made private (0600) when the shell
 starts, when a screen is plugged in or out, and on every save.
@@ -163,8 +170,10 @@ No sudo or pkexec is required.
 - `scripts/displays-store`, a Python 3 script (standard library only). It
   does all file reads and writes and receives its data on standard input,
   never in arguments.
-- `hyprctl monitors all -j` to read the screens. The helper runs it, waits at
-  most 4 s and takes at most 256 KiB.
+- `timeout` from coreutils, in front of every command below, always with
+  `--kill-after`: a command that does not stop when asked is killed.
+- `hyprctl monitors all -j` to read the screens. The helper runs it, for at
+  most 4 s, and takes at most 256 KiB.
 - `hyprctl eval` with `hl.monitor({...})` rules to apply a layout (needs an
   Omarchy version whose Hyprland configuration is Lua). The rules name
   connectors such as `HDMI-A-1`, never the monitor description. Names are
@@ -173,12 +182,14 @@ No sudo or pkexec is required.
 - `omarchy-notification-send` after an auto-applied layout that Hyprland
   accepted, with a fixed text
 
-The helper ends itself after 8 s, and the panel and the service stop a run of
-the helper or a `hyprctl eval` that has not finished after 10 s.
-`hyprctl dispatch` and `omarchy-notification-send` are started and not waited
-for. What a command prints is kept only up to a fixed size (256 KiB from the
-helper, 4 KiB from `hyprctl eval`). The plugin starts nothing else and stops
-no process it did not start.
+Each of these ends on its own: the helper after 8 s, `hyprctl eval` after
+6 s, `hyprctl dispatch` and `omarchy-notification-send` after 5 s. None of
+that depends on the panel being there; should a helper run or a
+`hyprctl eval` still be around after 10 s, the panel or the service stops it
+as well. `hyprctl dispatch` and `omarchy-notification-send` are started and
+not waited for. What a command prints is kept only up to a fixed size
+(256 KiB from the helper, 4 KiB from `hyprctl eval`). The plugin starts
+nothing else and stops no process it did not start.
 
 Nothing is sent over the network.
 

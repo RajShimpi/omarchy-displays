@@ -11,19 +11,38 @@ Data arrives on stdin, never in arguments.
                             (replaces the whole file; the panel uses update)
   displays-store tighten    make the plugin's own files private
 
-Limits. A run is ended after 8 s, whatever it is doing. Nothing over 256 KiB
-is read: not a file, not stdin, not what hyprctl prints. At most 16 screens,
-256 modes a screen and 64 saved layouts are handled; more is refused.
+Time. A run is ended after 8 s, whatever it is doing and whoever started it:
+setting that alarm is the first thing this script does. hyprctl runs under
+`timeout --kill-after`, in a process group of its own that is killed when its
+time is up.
+
+Size. Nothing over 256 KiB is read: not a file, not stdin, not what hyprctl
+prints. At most 16 screens, 256 modes a screen and 64 saved layouts are
+handled; more is refused.
 
 Files. Only regular files of the user, in real directories of the user.
 Nothing is read or written through a symlink: if monitors.lua or
 display-profiles.json is one, or the directory it is in, the command says so
 and stops. A file is replaced by writing the new one beside it and renaming
-that into place, after checking that the old one is still what was read.
-One command changes files at a time (a lock in $XDG_RUNTIME_DIR), and each of
-those also tightens files left by earlier versions.
+that into place.
+
+The lock ($XDG_RUNTIME_DIR/techspawn.displays.lock, never opened for writing)
+is held only while the file is read once more and the finished temporary
+files are renamed into place. Reading, checking and writing the new files out
+happen before it is taken; only when another run changed the file in between
+is that work done again, under the lock. The descriptor is close-on-exec and
+nothing is started while it is held, so no other process can keep the lock.
 """
-import collections, errno, fcntl, json, math, os, re, select, signal, stat, subprocess, sys, time
+import signal
+
+DEADLINE = 8  # seconds for the whole run
+# Before anything else. The default action of SIGALRM ends the process, and with it the lock.
+# An inherited "ignore" or a blocked signal would defeat that, so both are undone first.
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+signal.alarm(DEADLINE)
+
+import collections, errno, fcntl, json, math, os, re, select, stat, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 HYPR = os.path.join(HOME, ".config/hypr")
@@ -38,9 +57,9 @@ END_TAG = b"-- <<< techspawn.displays"
 BEGIN = BEGIN_TAG + b" (managed by the Displays bar panel; edits here are overwritten)"
 TEMP = ".techspawn.displays-"            # temporary files, beside the file they replace
 
-DEADLINE = 8             # seconds for the whole run
-LOCK_SECONDS = 3         # of those, waiting for another run to finish
-HYPRCTL_SECONDS = 4      # or waiting for hyprctl to answer
+LOCK_SECONDS = 3         # waiting for another run to give the lock back
+HYPRCTL_SECONDS = 4      # waiting for hyprctl to answer
+STALE_SECONDS = 60       # a temporary file this old belongs to no run: every run ends within DEADLINE
 LIMIT = 256 * 1024       # bytes: any file, stdin, what hyprctl prints, what this prints
 MAX_SCREENS = 16
 MAX_MODES = 256          # per screen
@@ -92,13 +111,14 @@ def folder(path, create=False):
 
 
 def lock():
-    """Hold the plugin's lock until this process ends; give up rather than write beside another run."""
+    """Take the plugin's lock, or give up after LOCK_SECONDS. Closing the descriptor gives it back."""
     runtime = os.environ.get("XDG_RUNTIME_DIR", "")
     place = folder(runtime) if os.path.isabs(runtime) else None
     if not place:
         raise Refused("XDG_RUNTIME_DIR is not set")
     try:
-        fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600,
+        # Read-only and never truncated: the file only exists to be locked. Close-on-exec: no child gets it.
+        fd = os.open(LOCK, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600,
                      dir_fd=place.fd)
         st = os.fstat(fd)
     except OSError as error:
@@ -117,7 +137,7 @@ def lock():
 
 
 def tighten():
-    """chmod 600 what earlier versions left behind, and clear up after a run that was interrupted."""
+    """chmod 600 what earlier versions left behind, and clear up after runs that were interrupted."""
     for path, names, legacy in ((OMARCHY, (PROFILES,), PROFILES + ".tmp"), (HYPR, (BACKUP, ORIGINAL), None)):
         try:
             place = folder(path)
@@ -127,7 +147,6 @@ def tighten():
             continue
         # Earlier versions wrote the profiles through "<file>.tmp" with default permissions.
         doomed = [legacy] if legacy else []
-        # Temporary files of an interrupted run. The lock is held, so none is in use.
         try:
             with os.scandir(place.fd) as entries:
                 for count, entry in enumerate(entries):
@@ -140,7 +159,9 @@ def tighten():
         for name in doomed:
             try:
                 st = os.lstat(name, dir_fd=place.fd)
-                if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+                # A temporary file may belong to a run under way, unless it is older than any run can be.
+                if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() \
+                        and (name == legacy or st.st_mtime < time.time() - STALE_SECONDS):
                     os.unlink(name, dir_fd=place.fd)
             except OSError:
                 pass
@@ -185,43 +206,91 @@ def read(place, name):
         os.close(fd)
 
 
-def write(place, name, data, mode=0o600, expect=False, backups=None):
-    """Replace a file in one step, through a private, randomly named temporary file beside it.
-
-    The new file is complete on disk before anything else is touched. Then
-    `backups` runs, if given. With `expect` (what read() returned for the
-    file, None for no such file) it is read again just before the rename and
-    left alone when it is no longer that. The rename replaces the directory
-    entry; it does not follow a link.
-    """
-    if len(data) > LIMIT:
-        raise Refused(name + " would grow past 256 KiB")
-    tmp = TEMP + os.urandom(8).hex()
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
-                     dir_fd=place.fd)
-    except OSError as error:
-        raise Refused("cannot write in %s: %s" % (place.path, error.strerror))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fchmod(f.fileno(), mode)
-            os.fsync(f.fileno())
-        if backups:
-            backups()
-        if expect is not False and read(place, name)[0] != expect:
-            raise Refused(name + " was changed by something else just now; try again")
+def discard(place, staged):
+    for item in staged:
         try:
-            os.replace(tmp, name, src_dir_fd=place.fd, dst_dir_fd=place.fd)
-        except OSError as error:
-            raise Refused("cannot replace %s: %s" % (name, error.strerror))
-    finally:
-        try:
-            os.unlink(tmp, dir_fd=place.fd)
-        except FileNotFoundError:
+            os.unlink(item[0], dir_fd=place.fd)
+        except OSError:
             pass
-    # Make the rename itself durable. Not every filesystem can sync a directory.
+
+
+def prepare(place, steps):
+    """Write each (name, bytes, mode, first) out in full, synced, under a random name that did not
+    exist: [(temporary name, name, first)]. Nothing that exists is touched yet."""
+    staged = []
+    try:
+        for name, data, mode, first in steps:
+            if len(data) > LIMIT:
+                raise Refused(name + " would grow past 256 KiB")
+            tmp = TEMP + os.urandom(8).hex()
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                             dir_fd=place.fd)
+            except OSError as error:
+                raise Refused("cannot write in %s: %s" % (place.path, error.strerror))
+            staged.append((tmp, name, first))
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fchmod(f.fileno(), mode)
+                os.fsync(f.fileno())
+    except BaseException:
+        discard(place, staged)
+        raise
+    return staged
+
+
+def change(path, name, plan, create=True):
+    """The one way a file is changed.
+
+    plan(place, old, mode) -> the files to put in place as (name, bytes, mode, first), the file
+    itself last, or [] when there is nothing to do. `first` marks a copy that is only kept when
+    the file itself is then replaced.
+
+    Without the lock, the file is read and everything is written out under temporary names.
+    With the lock, the file is read again and the temporary files are renamed into place: a
+    rename replaces the directory entry and follows no link. The lock is given back before the
+    directory is synced.
+    """
+    place = folder(path, create)
+    if not place:
+        return
+    old, mode = read(place, name)
+    staged = prepare(place, plan(place, old, mode))
+    if not staged:
+        return
+    put = []
+    try:
+        held = lock()
+        now, mode = read(place, name)
+        if now != old:
+            # Another run got in first. What it wrote is the new starting point, and this once
+            # the work is done under the lock (the alarm above still ends it).
+            discard(place, staged)
+            old, staged = now, []
+            staged = prepare(place, plan(place, old, mode))
+            if read(place, name)[0] != old:
+                raise Refused(name + " was changed by something else just now; try again")
+        for tmp, final, first in staged:
+            try:
+                os.replace(tmp, final, src_dir_fd=place.fd, dst_dir_fd=place.fd)
+            except OSError as error:
+                raise Refused("cannot replace %s: %s" % (final, error.strerror))
+            put.append((final, first))
+    except BaseException:
+        # The file itself was not replaced after all.
+        for final, first in put:
+            if first:
+                try:
+                    os.unlink(final, dir_fd=place.fd)
+                except OSError:
+                    pass
+        raise
+    else:
+        os.close(held)
+    finally:
+        discard(place, staged)
+    # Make the renames durable. Not every filesystem can sync a directory.
     try:
         os.fsync(place.fd)
     except OSError:
@@ -247,64 +316,49 @@ def save(text):
         raise Refused("no monitor rules to save")
     if len(rules) > MAX_SCREENS or not all(RULE.fullmatch(line) for line in rules):
         raise Refused("refusing to save a line that is not a monitor rule")
-
-    hypr = folder(HYPR, create=True)
-    old, mode = read(hypr, MONITORS)
-    lines = [] if old is None else old.split(b"\n")
-    span = block(lines)
     managed = [BEGIN] + rules + [END_TAG]
-    if span is None:
-        body = old or b""
-        if body and not body.endswith(b"\n"):
-            body += b"\n"
-        new = body + (b"\n" if body else b"") + b"\n".join(managed) + b"\n"
-    else:
-        new = b"\n".join(lines[:span[0]] + managed + lines[span[1] + 1:])
-    if new == old:
-        return
 
-    # The first time, the file as it is now is kept for good.
-    pristine = False
-    if old is not None and span is None:
-        try:
-            os.lstat(ORIGINAL, dir_fd=hypr.fd)
-        except FileNotFoundError:
-            pristine = True
-
-    def backups():
-        if pristine:
-            write(hypr, ORIGINAL, old)
+    def plan(place, old, mode):
+        lines = [] if old is None else old.split(b"\n")
+        span = block(lines)
+        if span is None:
+            body = old or b""
+            if body and not body.endswith(b"\n"):
+                body += b"\n"
+            new = body + (b"\n" if body else b"") + b"\n".join(managed) + b"\n"
+        else:
+            new = b"\n".join(lines[:span[0]] + managed + lines[span[1] + 1:])
+        if new == old:
+            return []
+        # The copies are in place before monitors.lua is replaced.
+        steps = []
         if old is not None:
-            write(hypr, BACKUP, old)
+            steps.append((BACKUP, old, 0o600, False))
+            if span is None:
+                # The first time the block is added, the file as it is now is kept for good.
+                try:
+                    os.lstat(ORIGINAL, dir_fd=place.fd)
+                except FileNotFoundError:
+                    steps.append((ORIGINAL, old, 0o600, True))
+        return steps + [(MONITORS, new, 0o600 if mode is None else mode, False)]
 
-    # The backups exist before monitors.lua is replaced.
-    try:
-        write(hypr, MONITORS, new, 0o600 if mode is None else mode, old, backups)
-    except BaseException:
-        # The block was not added after all, so that copy is not the original yet.
-        if pristine:
-            try:
-                os.unlink(ORIGINAL, dir_fd=hypr.fd)
-            except OSError:
-                pass
-        raise
+    change(HYPR, MONITORS, plan)
 
 
 def remove():
-    hypr = folder(HYPR)
-    old, mode = read(hypr, MONITORS) if hypr else (None, None)
-    if old is None:
-        return
-    lines = old.split(b"\n")
-    span = block(lines)
-    if span is None:
-        return
-    first, last = span
-    # save() put one empty line in front of the block.
-    if first > 0 and lines[first - 1] == b"":
-        first -= 1
-    write(hypr, MONITORS, b"\n".join(lines[:first] + lines[last + 1:]), mode, old,
-          lambda: write(hypr, BACKUP, old))
+    def plan(place, old, mode):
+        lines = [] if old is None else old.split(b"\n")
+        span = block(lines)
+        if span is None:
+            return []
+        first, last = span
+        # save() put one empty line in front of the block.
+        if first > 0 and lines[first - 1] == b"":
+            first -= 1
+        return [(BACKUP, old, 0o600, False),
+                (MONITORS, b"\n".join(lines[:first] + lines[last + 1:]), mode, False)]
+
+    change(HYPR, MONITORS, plan, create=False)
 
 
 # ---- display-profiles.json ----
@@ -331,9 +385,8 @@ def layout(profile):
             "saved": saved[:40] if isinstance(saved, str) else "", "monitors": clean}
 
 
-def store(place):
-    """(bytes or None, dict) of display-profiles.json. A damaged or oversized one is refused, not guessed at."""
-    old = read(place, PROFILES)[0] if place else None
+def parse(old):
+    """What display-profiles.json holds (None: no file). A damaged or overfull one is refused, not guessed at."""
     data = {"profiles": {}}
     if old is not None and old.strip():
         try:
@@ -344,7 +397,7 @@ def store(place):
             raise Refused("display-profiles.json is damaged; fix or remove it first")
         if len(data["profiles"]) > MAX_PROFILES:
             raise Refused("display-profiles.json holds more than %d layouts; remove some first" % MAX_PROFILES)
-    return old, data
+    return data
 
 
 def encode(data):
@@ -354,13 +407,13 @@ def encode(data):
 def update(text):
     """{"autoApply": bool, "writeConfig": bool, "save": {"key": str, "profile": {}}, "forget": str}, each optional."""
     try:
-        change = json.loads(text)
+        wanted = json.loads(text)
     except (ValueError, RecursionError):
-        change = None
-    if not isinstance(change, dict) or set(change) - {"autoApply", "writeConfig", "save", "forget"}:
+        wanted = None
+    if not isinstance(wanted, dict) or set(wanted) - {"autoApply", "writeConfig", "save", "forget"}:
         raise Refused("not a change to the saved layouts")
-    switches = {key: change[key] for key in ("autoApply", "writeConfig") if key in change}
-    saved, forgotten = change.get("save"), change.get("forget")
+    switches = {key: wanted[key] for key in ("autoApply", "writeConfig") if key in wanted}
+    saved, forgotten = wanted.get("save"), wanted.get("forget")
     if saved is not None:
         if not isinstance(saved, dict) or set(saved) != {"key", "profile"} or not isinstance(saved["key"], str) \
                 or not 0 < len(saved["key"]) <= MAX_KEY or layout(saved["profile"]) is None:
@@ -369,17 +422,20 @@ def update(text):
             or not (forgotten is None or isinstance(forgotten, str)):
         raise Refused("not a change to the saved layouts")
 
-    # The change is laid over what is on disk now, not over what the panel last saw.
-    omarchy = folder(OMARCHY, create=True)
-    old, data = store(omarchy)
-    data.update(switches)
-    if saved is not None:
-        if saved["key"] not in data["profiles"] and len(data["profiles"]) >= MAX_PROFILES:
-            raise Refused("%d layouts are saved already; forget one first" % MAX_PROFILES)
-        data["profiles"][saved["key"]] = layout(saved["profile"])
-    if forgotten is not None:
-        data["profiles"].pop(forgotten, None)
-    write(omarchy, PROFILES, encode(data), 0o600, old)
+    # The change is laid over what is on disk when it is written, not over what the panel last saw.
+    def plan(place, old, mode):
+        data = parse(old)
+        data.update(switches)
+        if saved is not None:
+            if saved["key"] not in data["profiles"] and len(data["profiles"]) >= MAX_PROFILES:
+                raise Refused("%d layouts are saved already; forget one first" % MAX_PROFILES)
+            data["profiles"][saved["key"]] = layout(saved["profile"])
+        if forgotten is not None:
+            data["profiles"].pop(forgotten, None)
+        new = encode(data)
+        return [] if new == old else [(PROFILES, new, 0o600, False)]
+
+    change(OMARCHY, PROFILES, plan)
 
 
 def profiles(text):
@@ -390,35 +446,51 @@ def profiles(text):
     if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict) \
             or len(data["profiles"]) > MAX_PROFILES:
         raise Refused("not a profile store")
-    omarchy = folder(OMARCHY, create=True)
-    write(omarchy, PROFILES, encode(data), 0o600, read(omarchy, PROFILES)[0])
+    new = encode(data)
+    change(OMARCHY, PROFILES, lambda place, old, mode: [] if new == old else [(PROFILES, new, 0o600, False)])
 
 
 # ---- reading, for the panel and the service ----
 
 def screens():
     """`hyprctl monitors all -j`, cut down to what the panel uses."""
+    # timeout sends TERM when the time is up and KILL a second later, also if this script is gone by then.
+    command = ["timeout", "--kill-after=1", str(HYPRCTL_SECONDS), "hyprctl", "monitors", "all", "-j"]
     try:
-        process = subprocess.Popen(["hyprctl", "monitors", "all", "-j"], stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
     except OSError:
-        raise Refused("hyprctl could not be started")
-    raw, deadline = b"", time.monotonic() + HYPRCTL_SECONDS
+        raise Refused("timeout (coreutils) could not be started")
+    raw, late, deadline = b"", False, time.monotonic() + HYPRCTL_SECONDS + 1.5
     try:
         fd = process.stdout.fileno()
         while len(raw) <= LIMIT:
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([fd], [], [], left)[0]:
-                raise Refused("hyprctl did not answer in %d s" % HYPRCTL_SECONDS)
+                late = True
+                break
             chunk = os.read(fd, LIMIT + 1 - len(raw))
             if not chunk:
                 break
             raw += chunk
-        else:
-            raise Refused("hyprctl printed more than 256 KiB")
     finally:
-        process.kill()
-        process.wait()
+        # Normally it is gone by now. Otherwise whatever is left, hyprctl included, is killed:
+        # the group is this child's own, and it is still there to be the group's leader.
+        try:
+            process.wait(0.5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            process.wait()
+    if len(raw) > LIMIT:
+        raise Refused("hyprctl printed more than 256 KiB")
+    # 124: ended by timeout's TERM. Killed: timeout's KILL goes to its whole group, itself included.
+    if late or process.returncode in (124, 137, -signal.SIGKILL):
+        raise Refused("hyprctl did not answer in %d s" % HYPRCTL_SECONDS)
+    if process.returncode in (126, 127):
+        raise Refused("hyprctl could not be started")
     try:
         listed = json.loads(raw.decode("utf-8", "replace"))
     except (ValueError, RecursionError):
@@ -445,12 +517,13 @@ def screens():
 
 
 def report():
-    """One bounded answer for the panel. It changes nothing, so it takes no lock."""
+    """One bounded answer for the panel. It changes nothing and takes no lock."""
     out = {"monitors": screens(), "autoApply": True, "writeConfig": None, "block": False,
            "profiles": {}, "problem": ""}
     # A saved-layouts file that cannot be used is said in `problem`; the screens are still shown.
     try:
-        data = store(folder(OMARCHY))[1]
+        omarchy = folder(OMARCHY)
+        data = parse(read(omarchy, PROFILES)[0] if omarchy else None)
         out["autoApply"] = data.get("autoApply") is not False
         if isinstance(data.get("writeConfig"), bool):
             out["writeConfig"] = data["writeConfig"]
@@ -479,8 +552,6 @@ UNCHANGED = {"update": PROFILES, "profiles": PROFILES, "save": MONITORS, "remove
 
 
 def main(args):
-    # For the whole run, whatever it is doing: SIGALRM ends the process, and with it the lock.
-    signal.alarm(DEADLINE)
     os.umask(0o077)
     if len(args) != 1 or args[0] not in ("read", "update", "save", "remove", "profiles", "tighten"):
         print(__doc__, file=sys.stderr)
@@ -495,7 +566,6 @@ def main(args):
             text = sys.stdin.buffer.read(LIMIT + 1)
             if len(text) > LIMIT:
                 raise Refused("more than 256 KiB of input")
-        lock()
         tighten()
         if command == "update":
             update(text)
@@ -508,7 +578,7 @@ def main(args):
     except (Refused, OSError) as error:
         why = str(error) if isinstance(error, Refused) \
             else "%s: %s" % (error.filename or command, error.strerror or error)
-        # Every refusal and every error comes before the rename, so the file is as it was.
+        # Every refusal and every error comes before the file is renamed into place, so it is as it was.
         if command in UNCHANGED:
             why += ". %s was not changed." % UNCHANGED[command]
         print("displays-store: " + why, file=sys.stderr)
