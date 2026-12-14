@@ -1,9 +1,14 @@
 .pragma library
 
-// Pure display-layout logic for the Displays panel: parse `hyprctl monitors
-// all -j`, compute the logical layout, snap dragged displays onto a shared
-// edge (that shared edge is what the cursor crosses), and turn the result
-// into hl.monitor() Lua.
+// Pure display-layout logic for the Displays panel: parse what
+// `displays-store read` reports, compute the logical layout, snap dragged
+// displays onto a shared edge (that shared edge is what the cursor crosses),
+// and turn the result into hl.monitor() Lua.
+
+// The same limits as scripts/displays-store, checked again before anything is kept.
+var MAX_SCREENS = 16
+var MAX_MODES = 256
+var MAX_PROFILES = 64
 
 var SCALES = [1, 1.25, 1.5, 1.6, 1.75, 2]
 var ROTATIONS = [
@@ -24,7 +29,8 @@ function round2(n) {
 function parseModes(list) {
   var out = []
   var seen = {}
-  for (var i = 0; i < (list || []).length; i++) {
+  if (!Array.isArray(list)) return out
+  for (var i = 0; i < list.length && i < MAX_MODES; i++) {
     var m = /^(\d+)x(\d+)@([\d.]+)Hz$/.exec(String(list[i]))
     if (!m) continue
     var key = m[1] + "x" + m[2] + "@" + Number(m[3]).toFixed(2)
@@ -35,10 +41,35 @@ function parseModes(list) {
   return out
 }
 
-function parseMonitors(raw) {
-  var list
-  try { list = JSON.parse(raw) } catch (e) { return null }
-  if (!Array.isArray(list)) return null
+// What `displays-store read` printed, or null when it cannot be used:
+// { monitors, store: { autoApply, writeConfig, profiles }, block, problem }.
+// The text is at most 256 KiB (CappedText), so parsing it is bounded too.
+function parseRead(text) {
+  var d
+  try { d = JSON.parse(text) } catch (e) { return null }
+  if (!d || typeof d !== "object") return null
+  var monitors = monitorsFrom(d.monitors)
+  if (!monitors) return null
+  var store = emptyStore()
+  var saved = d.profiles
+  if (saved && typeof saved === "object" && !Array.isArray(saved) && Object.keys(saved).length <= MAX_PROFILES)
+    store.profiles = saved
+  store.autoApply = d.autoApply !== false
+  if (typeof d.writeConfig === "boolean") store.writeConfig = d.writeConfig
+  return {
+    monitors: monitors,
+    store: store,
+    block: d.block === true,
+    problem: typeof d.problem === "string" ? d.problem.slice(0, 300) : ""
+  }
+}
+
+function emptyStore() {
+  return { autoApply: true, profiles: {} }
+}
+
+function monitorsFrom(list) {
+  if (!Array.isArray(list) || list.length > MAX_SCREENS) return null
   var out = []
   for (var i = 0; i < list.length; i++) {
     var m = list[i]
@@ -54,7 +85,7 @@ function parseMonitors(raw) {
       refresh: Number(m.refreshRate) || 60,
       x: Number(m.x) || 0,
       y: Number(m.y) || 0,
-      scale: round2(m.scale || 1),
+      scale: round2(Number(m.scale) > 0 ? Number(m.scale) : 1),
       transform: Number(m.transform) || 0,
       mirror: (m.mirrorOf && m.mirrorOf !== "none") ? String(m.mirrorOf) : "",
       focused: m.focused === true,
@@ -301,8 +332,7 @@ function luaString(s) {
 
 // Anything written into Lua outside a string has to be a plain finite number.
 function num(v, fallback) {
-  var n = Number(v)
-  return isFinite(n) ? n : fallback
+  return typeof v === "number" && isFinite(v) ? v : fallback
 }
 
 // `byDesc` pins an external rule to the physical screen instead of the socket.
@@ -311,11 +341,12 @@ function num(v, fallback) {
 function rule(m, byDesc) {
   var output = (byDesc && !m.internal && m.desc !== "") ? "desc:" + m.desc : m.name
   if (!m.enabled) return "hl.monitor({ output = " + luaString(output) + ", disabled = true })"
+  var scale = round2(num(m.scale, 1))
   var parts = [
     "output = " + luaString(output),
     "mode = " + luaString(m.width + "x" + m.height + "@" + Number(m.refresh).toFixed(2)),
     "position = " + luaString(m.x + "x" + m.y),
-    "scale = " + round2(num(m.scale, 1))
+    "scale = " + (scale > 0 ? scale : 1)
   ]
   if (num(m.transform, 0)) parts.push("transform = " + Math.round(num(m.transform, 0)))
   if (m.mirror) parts.push("mirror = " + luaString(m.mirror))
@@ -372,36 +403,33 @@ function profileFrom(list) {
   }
 }
 
+// The saved layout for a set of screens, or null. The key is built from what
+// the screens call themselves, so it is only ever looked up as an own key.
+function profileFor(store, key) {
+  var all = store && store.profiles
+  return all && Object.prototype.hasOwnProperty.call(all, key) ? all[key] : null
+}
+
 // The live list with a profile's settings laid over it, or null when the
 // profile does not describe exactly these screens.
 function withProfile(list, profile) {
-  if (!profile || !profile.monitors || profile.monitors.length !== list.length) return null
+  if (!profile || !Array.isArray(profile.monitors) || profile.monitors.length !== list.length) return null
   var out = clone(list)
+  // "=" keeps a screen that calls itself "constructor" off the object's built-in members.
   var byId = {}
-  out.forEach(function(m) { byId[identity(m)] = m })
+  out.forEach(function(m) { byId["=" + identity(m)] = m })
   for (var i = 0; i < profile.monitors.length; i++) {
     var p = profile.monitors[i]
-    var m = byId[p.id]
+    var m = p ? byId["=" + p.id] : null
     if (!m) return null
     // The profile file can be edited by hand: take only values of the right type.
     m.enabled = p.enabled === true
     m.width = num(p.width, m.width); m.height = num(p.height, m.height); m.refresh = num(p.refresh, m.refresh)
     m.x = num(p.x, m.x); m.y = num(p.y, m.y); m.scale = num(p.scale, m.scale); m.transform = num(p.transform, m.transform)
-    m.mirror = p.mirrorId && byId[p.mirrorId] ? byId[p.mirrorId].name : ""
+    m.mirror = p.mirrorId && byId["=" + p.mirrorId] ? byId["=" + p.mirrorId].name : ""
   }
-  return out
-}
-
-function parseProfiles(text) {
-  try {
-    var d = JSON.parse(text)
-    if (d && typeof d === "object") {
-      if (!d.profiles || typeof d.profiles !== "object") d.profiles = {}
-      if (d.autoApply === undefined) d.autoApply = true
-      return d
-    }
-  } catch (e) {}
-  return { autoApply: true, profiles: {} }
+  // A profile is applied with nobody watching: never one that leaves every screen dark.
+  return placed(out).length > 0 ? out : null
 }
 
 function layoutKey(list) {

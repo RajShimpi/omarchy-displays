@@ -1,130 +1,518 @@
 #!/usr/bin/env python3
-"""File writes for the Displays panel. Data arrives on stdin, never in arguments.
+"""Everything the Displays panel reads from disk or writes to it, with limits.
+Data arrives on stdin, never in arguments.
 
+  displays-store read       the screens Hyprland reports, the saved layouts and whether
+                            monitors.lua holds the managed block -> JSON (stdout)
+  displays-store update     one change to the saved layouts, JSON (stdin) -> display-profiles.json
   displays-store save       monitor rules (stdin) -> managed block in monitors.lua
-  displays-store profiles   saved layouts, JSON (stdin) -> display-profiles.json
+  displays-store remove     take the managed block out of monitors.lua again
+  displays-store profiles   all saved layouts, JSON (stdin) -> display-profiles.json
+                            (replaces the whole file; the panel uses update)
   displays-store tighten    make the plugin's own files private
 
-Every command also tightens files left by earlier versions.
+Limits. A run is ended after 8 s, whatever it is doing. Nothing over 256 KiB
+is read: not a file, not stdin, not what hyprctl prints. At most 16 screens,
+256 modes a screen and 64 saved layouts are handled; more is refused.
+
+Files. Only regular files of the user, in real directories of the user.
+Nothing is read or written through a symlink: if monitors.lua or
+display-profiles.json is one, or the directory it is in, the command says so
+and stops. A file is replaced by writing the new one beside it and renaming
+that into place, after checking that the old one is still what was read.
+One command changes files at a time (a lock in $XDG_RUNTIME_DIR), and each of
+those also tightens files left by earlier versions.
 """
-import json, os, stat, sys, tempfile
+import collections, errno, fcntl, json, math, os, re, select, signal, stat, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
-MONITORS = os.path.join(HOME, ".config/hypr/monitors.lua")
-PROFILES = os.path.join(HOME, ".config/omarchy/display-profiles.json")
-BACKUP = MONITORS + ".bak.displays"    # the file as it was before the last save
-ORIGINAL = MONITORS + ".orig.displays"  # the file as it was before the block was first added
+HYPR = os.path.join(HOME, ".config/hypr")
+OMARCHY = os.path.join(HOME, ".config/omarchy")
+MONITORS = "monitors.lua"                # in HYPR
+BACKUP = MONITORS + ".bak.displays"      # monitors.lua as it was before the last change
+ORIGINAL = MONITORS + ".orig.displays"   # monitors.lua as it was before the block was first added
+PROFILES = "display-profiles.json"       # in OMARCHY
+LOCK = "techspawn.displays.lock"         # in $XDG_RUNTIME_DIR
 BEGIN_TAG = b"-- >>> techspawn.displays"
 END_TAG = b"-- <<< techspawn.displays"
 BEGIN = BEGIN_TAG + b" (managed by the Displays bar panel; edits here are overwritten)"
+TEMP = ".techspawn.displays-"            # temporary files, beside the file they replace
+
+DEADLINE = 8             # seconds for the whole run
+LOCK_SECONDS = 3         # of those, waiting for another run to finish
+HYPRCTL_SECONDS = 4      # or waiting for hyprctl to answer
+LIMIT = 256 * 1024       # bytes: any file, stdin, what hyprctl prints, what this prints
+MAX_SCREENS = 16
+MAX_MODES = 256          # per screen
+MAX_PROFILES = 64        # saved layouts
+MAX_TEXT = 256           # characters of a screen's name or description
+MAX_KEY = MAX_SCREENS * (MAX_TEXT + 3)  # a saved layout is filed under its screens' names
+MAX_ENTRIES = 4096       # directory entries looked at when clearing up temporary files
+
+# Exactly what Model.js writes: the block is Lua that Hyprland runs, so anything
+# else is refused. A string holds no control characters, and only \" and \\.
+STRING = rb'"(?:[^"\\\x00-\x1f\x7f]|\\["\\])*"'
+RULE = re.compile(
+    rb'hl\.monitor\(\{ output = ' + STRING + rb', (?:disabled = true|'
+    rb'mode = "\d+x\d+@\d+\.\d\d", position = "-?\d+x-?\d+", scale = \d+(?:\.\d+)?'
+    rb'(?:, transform = [0-7])?(?:, mirror = ' + STRING + rb')?) \}\)')
+MODE = re.compile(r'\d{1,6}x\d{1,6}@\d{1,4}(?:\.\d{1,6})?Hz')
+
+Folder = collections.namedtuple("Folder", "path fd")
 
 
-def fail(message):
-    print("displays-store: " + message, file=sys.stderr)
-    sys.exit(1)
+class Refused(Exception):
+    """Something this script will not do. The text ends up in the panel's status line."""
 
 
-def private(path):
-    """chmod 600 a regular file of ours, never through a symlink."""
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) \
+        and math.isfinite(value) and abs(value) <= 1e7
+
+
+def folder(path, create=False):
+    """A real directory of the user, held open; None when there is none. Never a symlink."""
+    for attempt in (0, 1):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            break
+        except FileNotFoundError:
+            if not create:
+                return None
+            if attempt:
+                raise Refused("cannot create " + path)
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise Refused(path + " is a symlink, or not a directory; Displays does not work through links")
+            raise
+    if os.fstat(fd).st_uid != os.getuid():
+        raise Refused(path + " belongs to another user")
+    return Folder(path, fd)
+
+
+def lock():
+    """Hold the plugin's lock until this process ends; give up rather than write beside another run."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    place = folder(runtime) if os.path.isabs(runtime) else None
+    if not place:
+        raise Refused("XDG_RUNTIME_DIR is not set")
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return
+        fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600,
+                     dir_fd=place.fd)
+        st = os.fstat(fd)
+    except OSError as error:
+        raise Refused("cannot open %s in %s: %s" % (LOCK, runtime, error.strerror))
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        raise Refused(LOCK + " is not a regular file of yours")
+    deadline = time.monotonic() + LOCK_SECONDS
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise Refused("another save is still running")
+            time.sleep(0.05)
+
+
+def tighten():
+    """chmod 600 what earlier versions left behind, and clear up after a run that was interrupted."""
+    for path, names, legacy in ((OMARCHY, (PROFILES,), PROFILES + ".tmp"), (HYPR, (BACKUP, ORIGINAL), None)):
+        try:
+            place = folder(path)
+        except (Refused, OSError):
+            continue
+        if not place:
+            continue
+        # Earlier versions wrote the profiles through "<file>.tmp" with default permissions.
+        doomed = [legacy] if legacy else []
+        # Temporary files of an interrupted run. The lock is held, so none is in use.
+        try:
+            with os.scandir(place.fd) as entries:
+                for count, entry in enumerate(entries):
+                    if count >= MAX_ENTRIES:
+                        break
+                    if entry.name.startswith(TEMP):
+                        doomed.append(entry.name)
+        except OSError:
+            pass
+        for name in doomed:
+            try:
+                st = os.lstat(name, dir_fd=place.fd)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+                    os.unlink(name, dir_fd=place.fd)
+            except OSError:
+                pass
+        for name in names:
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=place.fd)
+            except OSError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+                    os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+        os.close(place.fd)
+
+
+def read(place, name):
+    """(bytes, mode) of a regular file of the user, or (None, None) when there is none."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=place.fd)
+    except FileNotFoundError:
+        return None, None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise Refused(name + " is a symlink; Displays does not read or write through links")
+        raise
     try:
         st = os.fstat(fd)
-        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
-            os.fchmod(fd, 0o600)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(name + " is not a regular file")
+        if st.st_uid != os.getuid():
+            raise Refused(name + " belongs to another user")
+        data = b""
+        while len(data) <= LIMIT:
+            chunk = os.read(fd, LIMIT + 1 - len(data))
+            if not chunk:
+                return data, stat.S_IMODE(st.st_mode)
+            data += chunk
+        raise Refused(name + " is larger than 256 KiB")
     finally:
         os.close(fd)
 
 
-def tighten():
-    # Earlier versions wrote the profiles through "<file>.tmp" with default
-    # permissions; an interrupted write could leave it behind.
+def write(place, name, data, mode=0o600, expect=False, backups=None):
+    """Replace a file in one step, through a private, randomly named temporary file beside it.
+
+    The new file is complete on disk before anything else is touched. Then
+    `backups` runs, if given. With `expect` (what read() returned for the
+    file, None for no such file) it is read again just before the rename and
+    left alone when it is no longer that. The rename replaces the directory
+    entry; it does not follow a link.
+    """
+    if len(data) > LIMIT:
+        raise Refused(name + " would grow past 256 KiB")
+    tmp = TEMP + os.urandom(8).hex()
     try:
-        os.unlink(PROFILES + ".tmp")
-    except FileNotFoundError:
-        pass
-    # A profiles file symlinked elsewhere (dotfiles) is tightened at its target.
-    for path in (os.path.realpath(PROFILES), BACKUP, ORIGINAL):
-        private(path)
-
-
-def write(path, data, mode=0o600):
-    """Atomic replace through a private, randomly named temporary file."""
-    folder = os.path.dirname(path)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", dir=folder)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                     dir_fd=place.fd)
+    except OSError as error:
+        raise Refused("cannot write in %s: %s" % (place.path, error.strerror))
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
             os.fchmod(f.fileno(), mode)
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        if backups:
+            backups()
+        if expect is not False and read(place, name)[0] != expect:
+            raise Refused(name + " was changed by something else just now; try again")
+        try:
+            os.replace(tmp, name, src_dir_fd=place.fd, dst_dir_fd=place.fd)
+        except OSError as error:
+            raise Refused("cannot replace %s: %s" % (name, error.strerror))
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        try:
+            os.unlink(tmp, dir_fd=place.fd)
+        except FileNotFoundError:
+            pass
+    # Make the rename itself durable. Not every filesystem can sync a directory.
+    try:
+        os.fsync(place.fd)
+    except OSError:
+        pass
+
+
+# ---- monitors.lua ----
+
+def block(lines):
+    """(first, last) line of the managed block, or None when there is none."""
+    begins = [i for i, line in enumerate(lines) if line.startswith(BEGIN_TAG)]
+    ends = [i for i, line in enumerate(lines) if line.startswith(END_TAG)]
+    if not begins and not ends:
+        return None
+    if len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]:
+        return begins[0], ends[0]
+    raise Refused("the techspawn.displays markers in monitors.lua are damaged; fix or remove them first")
 
 
 def save(text):
     rules = [line for line in text.split(b"\n") if line.strip()]
     if not rules:
-        fail("no monitor rules to save")
-    for line in rules:
-        if not (line.startswith(b"hl.monitor({ ") and line.endswith(b" })")) or b"\r" in line:
-            fail("refusing to save a line that is not a monitor rule")
+        raise Refused("no monitor rules to save")
+    if len(rules) > MAX_SCREENS or not all(RULE.fullmatch(line) for line in rules):
+        raise Refused("refusing to save a line that is not a monitor rule")
 
-    # Write through a symlink (dotfile setups) instead of replacing it.
-    target = os.path.realpath(MONITORS)
-    try:
-        with open(target, "rb") as f:
-            old, mode = f.read(), stat.S_IMODE(os.fstat(f.fileno()).st_mode)
-    except FileNotFoundError:
-        old, mode = None, 0o600
-
+    hypr = folder(HYPR, create=True)
+    old, mode = read(hypr, MONITORS)
     lines = [] if old is None else old.split(b"\n")
-    begins = [i for i, line in enumerate(lines) if line.startswith(BEGIN_TAG)]
-    ends = [i for i, line in enumerate(lines) if line.startswith(END_TAG)]
-    block = [BEGIN] + rules + [END_TAG]
-    if not begins and not ends:
-        if old is not None and not os.path.lexists(ORIGINAL):
-            write(ORIGINAL, old)
+    span = block(lines)
+    managed = [BEGIN] + rules + [END_TAG]
+    if span is None:
         body = old or b""
         if body and not body.endswith(b"\n"):
             body += b"\n"
-        new = body + (b"\n" if body else b"") + b"\n".join(block) + b"\n"
-    elif len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]:
-        new = b"\n".join(lines[:begins[0]] + block + lines[ends[0] + 1:])
+        new = body + (b"\n" if body else b"") + b"\n".join(managed) + b"\n"
     else:
-        fail("the techspawn.displays markers in monitors.lua are damaged; fix or remove them first")
-
+        new = b"\n".join(lines[:span[0]] + managed + lines[span[1] + 1:])
     if new == old:
         return
-    if old is not None:
-        write(BACKUP, old)
-    write(target, new, mode)
+
+    # The first time, the file as it is now is kept for good.
+    pristine = False
+    if old is not None and span is None:
+        try:
+            os.lstat(ORIGINAL, dir_fd=hypr.fd)
+        except FileNotFoundError:
+            pristine = True
+
+    def backups():
+        if pristine:
+            write(hypr, ORIGINAL, old)
+        if old is not None:
+            write(hypr, BACKUP, old)
+
+    # The backups exist before monitors.lua is replaced.
+    try:
+        write(hypr, MONITORS, new, 0o600 if mode is None else mode, old, backups)
+    except BaseException:
+        # The block was not added after all, so that copy is not the original yet.
+        if pristine:
+            try:
+                os.unlink(ORIGINAL, dir_fd=hypr.fd)
+            except OSError:
+                pass
+        raise
+
+
+def remove():
+    hypr = folder(HYPR)
+    old, mode = read(hypr, MONITORS) if hypr else (None, None)
+    if old is None:
+        return
+    lines = old.split(b"\n")
+    span = block(lines)
+    if span is None:
+        return
+    first, last = span
+    # save() put one empty line in front of the block.
+    if first > 0 and lines[first - 1] == b"":
+        first -= 1
+    write(hypr, MONITORS, b"\n".join(lines[:first] + lines[last + 1:]), mode, old,
+          lambda: write(hypr, BACKUP, old))
+
+
+# ---- display-profiles.json ----
+
+def layout(profile):
+    """A saved layout cut down to the fields the panel uses, or None when it is not one."""
+    screens = profile.get("monitors") if isinstance(profile, dict) else None
+    if not isinstance(screens, list) or not 0 < len(screens) <= MAX_SCREENS:
+        return None
+    clean = []
+    for screen in screens:
+        if not isinstance(screen, dict) or not isinstance(screen.get("id"), str) \
+                or not 0 < len(screen["id"]) <= MAX_TEXT:
+            return None
+        mirror = screen.get("mirrorId")
+        item = {"id": screen["id"], "enabled": screen.get("enabled") is True,
+                "mirrorId": mirror if isinstance(mirror, str) and len(mirror) <= MAX_TEXT else ""}
+        for field in ("width", "height", "refresh", "x", "y", "scale", "transform"):
+            if number(screen.get(field)):
+                item[field] = screen[field]
+        clean.append(item)
+    name, saved = profile.get("name"), profile.get("saved")
+    return {"name": name[:200] if isinstance(name, str) else "",
+            "saved": saved[:40] if isinstance(saved, str) else "", "monitors": clean}
+
+
+def store(place):
+    """(bytes or None, dict) of display-profiles.json. A damaged or oversized one is refused, not guessed at."""
+    old = read(place, PROFILES)[0] if place else None
+    data = {"profiles": {}}
+    if old is not None and old.strip():
+        try:
+            data = json.loads(old)
+        except (ValueError, RecursionError):
+            data = None
+        if not isinstance(data, dict) or not isinstance(data.setdefault("profiles", {}), dict):
+            raise Refused("display-profiles.json is damaged; fix or remove it first")
+        if len(data["profiles"]) > MAX_PROFILES:
+            raise Refused("display-profiles.json holds more than %d layouts; remove some first" % MAX_PROFILES)
+    return old, data
+
+
+def encode(data):
+    return (json.dumps(data, indent=2) + "\n").encode()
+
+
+def update(text):
+    """{"autoApply": bool, "writeConfig": bool, "save": {"key": str, "profile": {}}, "forget": str}, each optional."""
+    try:
+        change = json.loads(text)
+    except (ValueError, RecursionError):
+        change = None
+    if not isinstance(change, dict) or set(change) - {"autoApply", "writeConfig", "save", "forget"}:
+        raise Refused("not a change to the saved layouts")
+    switches = {key: change[key] for key in ("autoApply", "writeConfig") if key in change}
+    saved, forgotten = change.get("save"), change.get("forget")
+    if saved is not None:
+        if not isinstance(saved, dict) or set(saved) != {"key", "profile"} or not isinstance(saved["key"], str) \
+                or not 0 < len(saved["key"]) <= MAX_KEY or layout(saved["profile"]) is None:
+            raise Refused("not a change to the saved layouts")
+    if not all(isinstance(value, bool) for value in switches.values()) \
+            or not (forgotten is None or isinstance(forgotten, str)):
+        raise Refused("not a change to the saved layouts")
+
+    # The change is laid over what is on disk now, not over what the panel last saw.
+    omarchy = folder(OMARCHY, create=True)
+    old, data = store(omarchy)
+    data.update(switches)
+    if saved is not None:
+        if saved["key"] not in data["profiles"] and len(data["profiles"]) >= MAX_PROFILES:
+            raise Refused("%d layouts are saved already; forget one first" % MAX_PROFILES)
+        data["profiles"][saved["key"]] = layout(saved["profile"])
+    if forgotten is not None:
+        data["profiles"].pop(forgotten, None)
+    write(omarchy, PROFILES, encode(data), 0o600, old)
 
 
 def profiles(text):
     try:
         data = json.loads(text)
-        assert isinstance(data, dict) and isinstance(data.get("profiles"), dict)
-    except (ValueError, AssertionError):
-        fail("not a profile store")
-    write(os.path.realpath(PROFILES), (json.dumps(data, indent=2) + "\n").encode())
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict) \
+            or len(data["profiles"]) > MAX_PROFILES:
+        raise Refused("not a profile store")
+    omarchy = folder(OMARCHY, create=True)
+    write(omarchy, PROFILES, encode(data), 0o600, read(omarchy, PROFILES)[0])
+
+
+# ---- reading, for the panel and the service ----
+
+def screens():
+    """`hyprctl monitors all -j`, cut down to what the panel uses."""
+    try:
+        process = subprocess.Popen(["hyprctl", "monitors", "all", "-j"], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        raise Refused("hyprctl could not be started")
+    raw, deadline = b"", time.monotonic() + HYPRCTL_SECONDS
+    try:
+        fd = process.stdout.fileno()
+        while len(raw) <= LIMIT:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                raise Refused("hyprctl did not answer in %d s" % HYPRCTL_SECONDS)
+            chunk = os.read(fd, LIMIT + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+        else:
+            raise Refused("hyprctl printed more than 256 KiB")
+    finally:
+        process.kill()
+        process.wait()
+    try:
+        listed = json.loads(raw.decode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        listed = None
+    if not isinstance(listed, list):
+        raise Refused("hyprctl did not list the screens")
+    if len(listed) > MAX_SCREENS:
+        raise Refused("more than %d screens" % MAX_SCREENS)
+    out = []
+    for screen in listed:
+        if not isinstance(screen, dict) or not isinstance(screen.get("name"), str) or not screen["name"]:
+            continue
+        item = {"disabled": screen.get("disabled") is True, "focused": screen.get("focused") is True}
+        for field in ("name", "description", "make", "model", "mirrorOf"):
+            value = screen.get(field)
+            item[field] = value[:MAX_TEXT] if isinstance(value, str) else ""
+        for field in ("width", "height", "refreshRate", "x", "y", "scale", "transform"):
+            item[field] = screen[field] if number(screen.get(field)) else 0
+        modes = screen.get("availableModes")
+        item["availableModes"] = [mode for mode in modes[:MAX_MODES]
+                                  if isinstance(mode, str) and MODE.fullmatch(mode)] if isinstance(modes, list) else []
+        out.append(item)
+    return out
+
+
+def report():
+    """One bounded answer for the panel. It changes nothing, so it takes no lock."""
+    out = {"monitors": screens(), "autoApply": True, "writeConfig": None, "block": False,
+           "profiles": {}, "problem": ""}
+    # A saved-layouts file that cannot be used is said in `problem`; the screens are still shown.
+    try:
+        data = store(folder(OMARCHY))[1]
+        out["autoApply"] = data.get("autoApply") is not False
+        if isinstance(data.get("writeConfig"), bool):
+            out["writeConfig"] = data["writeConfig"]
+        for key, profile in data["profiles"].items():
+            clean = layout(profile)
+            if clean and 0 < len(key) <= MAX_KEY:
+                out["profiles"][key] = clean
+    except Refused as refusal:
+        out["problem"] = str(refusal)
+    except OSError as error:
+        out["problem"] = "%s: %s" % (error.filename or PROFILES, error.strerror or error)
+    # Only whether the block is there. Why monitors.lua cannot be used is said when it is to be written.
+    try:
+        hypr = folder(HYPR)
+        text = read(hypr, MONITORS)[0] if hypr else None
+        out["block"] = text is not None and any(line.startswith(BEGIN_TAG) for line in text.split(b"\n"))
+    except (Refused, OSError):
+        pass
+    text = json.dumps(out, separators=(",", ":"), allow_nan=False) + "\n"  # ASCII only
+    if len(text) > LIMIT:
+        raise Refused("more than 256 KiB to report")
+    sys.stdout.write(text)
+
+
+UNCHANGED = {"update": PROFILES, "profiles": PROFILES, "save": MONITORS, "remove": MONITORS}
 
 
 def main(args):
+    # For the whole run, whatever it is doing: SIGALRM ends the process, and with it the lock.
+    signal.alarm(DEADLINE)
     os.umask(0o077)
-    if args not in (["save"], ["profiles"], ["tighten"]):
+    if len(args) != 1 or args[0] not in ("read", "update", "save", "remove", "profiles", "tighten"):
         print(__doc__, file=sys.stderr)
         sys.exit(2)
-    tighten()
-    if args == ["save"]:
-        save(sys.stdin.buffer.read())
-    elif args == ["profiles"]:
-        profiles(sys.stdin.buffer.read())
+    command = args[0]
+    try:
+        if command == "read":
+            report()
+            return
+        text = b""
+        if command in ("update", "save", "profiles"):
+            text = sys.stdin.buffer.read(LIMIT + 1)
+            if len(text) > LIMIT:
+                raise Refused("more than 256 KiB of input")
+        lock()
+        tighten()
+        if command == "update":
+            update(text)
+        elif command == "save":
+            save(text)
+        elif command == "remove":
+            remove()
+        elif command == "profiles":
+            profiles(text)
+    except (Refused, OSError) as error:
+        why = str(error) if isinstance(error, Refused) \
+            else "%s: %s" % (error.filename or command, error.strerror or error)
+        # Every refusal and every error comes before the rename, so the file is as it was.
+        if command in UNCHANGED:
+            why += ". %s was not changed." % UNCHANGED[command]
+        print("displays-store: " + why, file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

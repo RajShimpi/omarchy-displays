@@ -13,30 +13,45 @@ import "Model.js" as Model
 // then Apply. Changes go live at once and revert after 15 s unless kept.
 // Keep saves the layout for this set of screens; with "Save to monitors.lua"
 // switched on it also writes a managed block of ~/.config/hypr/monitors.lua so
-// the layout survives a restart (scripts/displays-store).
+// the layout survives a restart. This panel opens no file itself: reading and
+// writing are runs of scripts/displays-store. What it reports is bounded, and
+// a write reads the file again under a lock, so nothing is written from what
+// this panel last saw.
 Panel {
   id: root
   moduleName: "techspawn.displays"
   ipcTarget: "techspawn.displays"
   manageIpc: true
 
-  readonly property string configPath: Quickshell.env("HOME") + "/.config/hypr/monitors.lua"
   readonly property string storeScript: Qt.resolvedUrl("scripts/displays-store").toString().replace(/^file:\/\//, "")
   readonly property int confirmSeconds: 15
-  readonly property string profilesPath: Quickshell.env("HOME") + "/.config/omarchy/display-profiles.json"
-  property var store: Model.parseProfiles("")
+  property var store: Model.emptyStore()
   readonly property string setupKey: Model.setupKey(live)
-  readonly property var setupProfile: store.profiles[setupKey] || null
+  readonly property var setupProfile: Model.profileFor(store, setupKey)
   // monitors.lua is only written after the user opts in. A managed block that is
   // already there (earlier versions) counts as opted in until switched off.
   property bool configHasBlock: false
   readonly property bool saveToConfig: store.writeConfig === undefined ? configHasBlock : store.writeConfig === true
-  property string pendingStore: ""
+  // Runs of the helper waiting their turn: { command, input, done }.
+  property var jobs: []
+  property bool storeBusy: false
+  // A change was written and the read that shows it has not come back yet.
+  property bool storeStale: false
+  property bool reading: false
 
   property var live: []          // what Hyprland reports right now
   property var edit: []          // what the panel is showing / editing
   property var snapshot: null    // layout before the last Apply, for revert
   property int countdown: 0
+  // False from Apply until Hyprland's answer to it has been read back. Only
+  // then is `live` the layout that Keep would save.
+  property bool settled: true
+  // A read under way started before the last change, so it is done again.
+  property bool rereadQueued: false
+  // "Save this setup" was clicked: save what a fresh read reports.
+  property bool saveRequested: false
+  // The layout to run once the hyprctl eval under way has finished.
+  property string queuedLua: ""
   property string selectedName: ""
   property string status: ""
 
@@ -57,12 +72,42 @@ Panel {
   }
 
   function refresh() {
-    if (!readProc.running) readProc.running = true
+    if (readProc.running) {
+      rereadQueued = true
+      return
+    }
+    reading = true
+    readProc.running = true
+  }
+
+  function readDone(raw) {
+    reading = false
+    if (rereadQueued) {
+      rereadQueued = false
+      Qt.callLater(refresh)
+      return
+    }
+    storeStale = false
+    var ok = loaded(raw)
+    if (ok && !applyProc.running && !settleTimer.running && queuedLua === "") settled = true
+    if (!saveRequested) return
+    saveRequested = false
+    if (ok) saveProfile("Saved the layout for this setup.")
+    else status = "Couldn't read the displays, so nothing was saved."
+  }
+
+  // A helper that could not be started never reports an exit.
+  function readLost() {
+    if (reading && !readProc.running) readDone("")
   }
 
   function loaded(raw) {
-    var list = Model.parseMonitors(raw)
-    if (!list) return
+    var got = Model.parseRead(raw)
+    if (!got) return false
+    var list = got.monitors
+    store = got.store
+    configHasBlock = got.block
+    if (got.problem !== "" && status === "") status = "Saved layouts can't be used: " + got.problem
     var keepEdits = dirty && !confirming
     live = list
     if (!keepEdits) edit = Model.clone(list)
@@ -70,6 +115,7 @@ Panel {
       var ext = edit.filter(function(m) { return !m.internal && m.enabled })[0]
       selectedName = ext ? ext.name : (edit.length ? edit[0].name : "")
     }
+    return true
   }
 
   // ---- editing ----
@@ -135,85 +181,132 @@ Panel {
 
   // ---- apply / confirm / keep ----
 
+  // One hyprctl eval at a time; a layout asked for meanwhile runs next.
   function run(lua) {
+    if (applyProc.running) {
+      queuedLua = lua
+      return
+    }
     applyProc.command = ["hyprctl", "eval", lua]
     applyProc.running = true
+  }
+
+  function ran(ok, output) {
+    if (!ok) {
+      var why = output !== "" && output !== "ok" ? output.slice(0, 300) : "hyprctl failed"
+      // Part of the layout may have landed, so go back instead of offering Keep.
+      if (confirming && queuedLua === "")
+        Qt.callLater(revert, "Couldn't apply that layout (" + why + "). Went back to the previous one.")
+      else if (!confirming)
+        status = "Couldn't put the previous layout back: " + why
+    }
+    if (queuedLua !== "") {
+      var lua = queuedLua
+      queuedLua = ""
+      Qt.callLater(run, lua)
+    } else {
+      settleTimer.restart()
+    }
   }
 
   function apply() {
     if (!dirty || applyProc.running) return
     if (!confirming) snapshot = Model.clone(live)
+    settled = false
     run(Model.rules(edit, false).join("\n"))
     countdown = confirmSeconds
     status = ""
   }
 
-  function revert() {
+  function revert(why) {
     if (!snapshot) { edit = Model.clone(live); return }
     var back = snapshot
     snapshot = null
     countdown = 0
     edit = Model.clone(back)
     run(Model.rules(back, false).join("\n"))
-    status = "Reverted."
+    status = why || "Reverted."
   }
 
   function keep() {
+    if (!confirming || !settled) return
     snapshot = null
     countdown = 0
-    saveProfile()
-    if (!saveToConfig) {
-      status = "Kept. monitors.lua was not changed."
-    } else if (!saveProc.running) {
-      saveProc.payload = Model.configBlock(live) + "\n"
-      saveProc.stdinEnabled = true
-      saveProc.running = true
+    saveProfile(saveToConfig ? "" : "Kept. monitors.lua was not changed.")
+    if (saveToConfig)
+      enqueue("save", Model.configBlock(live) + "\n", "Saved to ~/.config/hypr/monitors.lua")
+  }
+
+  // ---- saved layouts and monitors.lua (Service.qml applies the layouts on hotplug) ----
+
+  // One run of the helper at a time, in the order asked. The data goes over
+  // stdin: monitor descriptions can carry serial numbers. `done` is shown once
+  // that run has succeeded, never before.
+  function enqueue(command, input, done) {
+    jobs = jobs.concat([{ command: command, input: input, done: done }])
+    runJobs()
+  }
+
+  function runJobs() {
+    if (jobs.length === 0 || storeBusy || storeProc.running) return
+    var job = jobs[0]
+    jobs = jobs.slice(1)
+    storeBusy = true
+    storeProc.done = job.done
+    storeProc.input = job.input
+    storeProc.command = [storeScript, job.command]
+    storeProc.stdinEnabled = true
+    storeProc.running = true
+  }
+
+  // `code` is -1 when the helper could not be started at all.
+  function stored(code) {
+    if (!storeBusy || storeProc.running) return
+    storeBusy = false
+    if (code === 0) {
+      if (storeProc.done !== "") status = storeProc.done
+    } else {
+      // What is still waiting came from the same click; it is not written on top of a failure.
+      jobs = []
+      var why = storeErr.text.trim().split("\n").pop().replace(/^displays-store: /, "").slice(0, 300)
+      status = code > 0 && why !== "" ? "Not saved: " + why : "Not saved: the helper script did not run to the end."
     }
+    // Show what is on disk now.
+    storeStale = true
+    refresh()
+    Qt.callLater(runJobs)
   }
 
-  // ---- profiles (Service.qml applies them on hotplug) ----
-
-  function writeStore(next) {
-    store = next
-    pendingStore = JSON.stringify(next)
-    flushStore()
-  }
-
-  // The data goes over stdin: monitor descriptions can carry serial numbers.
-  function flushStore() {
-    if (pendingStore === "" || profileWriteProc.running) return
-    profileWriteProc.payload = pendingStore
-    pendingStore = ""
-    profileWriteProc.stdinEnabled = true
-    profileWriteProc.running = true
+  // A change to the saved layouts: the helper lays it over the file as it is on disk.
+  function change(patch, done) {
+    enqueue("update", JSON.stringify(patch), done)
   }
 
   function setSaveToConfig(on) {
-    var next = Model.clone(store)
-    next.writeConfig = on
-    writeStore(next)
-    status = on ? "Keep will now also write monitors.lua."
-      : "monitors.lua will not be changed. A block already in it stays until you remove it."
+    change({ writeConfig: on }, on ? "Keep will now also write monitors.lua."
+      : "monitors.lua will not be changed. A block already in it stays until you remove it.")
   }
 
-  function saveProfile() {
-    if (live.length === 0) return
-    var next = Model.clone(store)
-    next.profiles[setupKey] = Model.profileFrom(live)
-    writeStore(next)
+  function saveProfile(done) {
+    if (live.length === 0) {
+      status = "There is no display to save a layout for."
+      return
+    }
+    change({ save: { key: setupKey, profile: Model.profileFrom(live) } }, done)
+  }
+
+  // Saves what Hyprland reports now, not what this panel read when it opened.
+  function saveSetup() {
+    saveRequested = true
+    refresh()
   }
 
   function forgetProfile() {
-    var next = Model.clone(store)
-    delete next.profiles[setupKey]
-    writeStore(next)
-    status = "Forgot the layout for this setup."
+    change({ forget: setupKey }, "Forgot the layout for this setup.")
   }
 
   function setAutoApply(on) {
-    var next = Model.clone(store)
-    next.autoApply = on
-    writeStore(next)
+    change({ autoApply: on }, "")
   }
 
   function moveCursorTo(m) {
@@ -227,64 +320,44 @@ Panel {
   Component.onCompleted: refresh()
   onOpenedChanged: if (opened) { status = ""; refresh() }
 
+  // The screens, the saved layouts and whether monitors.lua holds the block:
+  // one answer from the helper, which bounds what it reads and what it prints.
   Process {
     id: readProc
-    command: ["hyprctl", "monitors", "all", "-j"]
-    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.loaded(text) }
+    command: [root.storeScript, "read"]
+    stdout: CappedText { id: readOut }
+    onStarted: readOut.reset()
+    onExited: function(code) { root.readDone(code === 0 && !readOut.overflow ? readOut.text : "") }
+    onRunningChanged: if (!running) Qt.callLater(root.readLost)
   }
 
   Process {
     id: applyProc
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var out = text.trim()
-        if (out !== "" && out !== "ok") root.status = out
-      }
+    stdout: CappedText { id: applyOut; limit: 4096 }
+    onStarted: applyOut.reset()
+    onExited: function(code) {
+      var output = applyOut.text.trim()
+      root.ran(code === 0 && !applyOut.overflow && (output === "" || output === "ok"), output)
     }
-    onExited: settleTimer.restart()
-  }
-
-  FileView {
-    path: root.profilesPath
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.store = Model.parseProfiles(text())
-  }
-
-  FileView {
-    path: root.configPath
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.configHasBlock = /^-- >>> techspawn\.displays/m.test(text())
-    onLoadFailed: root.configHasBlock = false
   }
 
   Process {
-    id: profileWriteProc
-    property string payload: ""
-    command: [root.storeScript, "profiles"]
+    id: storeProc
+    property string input: ""
+    property string done: ""
     // Closing stdin after the write tells the script the data is complete.
-    onStarted: { write(payload); payload = ""; stdinEnabled = false }
-    onExited: function(code) {
-      if (code !== 0) root.status = "Couldn't save the layout profile."
-      Qt.callLater(root.flushStore)
-    }
+    onStarted: { storeErr.reset(); write(input); input = ""; stdinEnabled = false }
+    stderr: CappedText { id: storeErr; limit: 4096 }
+    onExited: function(code) { root.stored(code) }
+    // A helper that could not be started never reports an exit.
+    onRunningChanged: if (!running) Qt.callLater(root.stored, -1)
   }
 
-  Process {
-    id: saveProc
-    property string payload: ""
-    command: [root.storeScript, "save"]
-    onStarted: { write(payload); payload = ""; stdinEnabled = false }
-    stderr: StdioCollector { id: saveErr; waitForEnd: true }
-    onExited: function(code) {
-      root.status = code === 0 ? "Saved to ~/.config/hypr/monitors.lua"
-        : (saveErr.text.trim() || "Couldn't write " + root.configPath)
-    }
-  }
+  // None of these should take long. One that hangs is stopped, so the panel
+  // never waits on it forever; that counts as a failure like any other.
+  Timer { interval: 10000; running: readProc.running; onTriggered: readProc.running = false }
+  Timer { interval: 10000; running: applyProc.running; onTriggered: applyProc.running = false }
+  Timer { interval: 10000; running: storeProc.running; onTriggered: storeProc.running = false }
 
   // Hyprland settles the new layout (and may round a scale) a beat after the
   // rule lands; read back what it actually did.
@@ -579,6 +652,8 @@ Panel {
                 font.family: root.font
                 font.pixelSize: Style.font.caption
                 elide: Text.ElideRight
+                // A description with line breaks in it stays one line.
+                maximumLineCount: 1
               }
             }
 
@@ -735,6 +810,8 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             foreground: root.fg
             checked: root.store.autoApply !== false
+            // The switch shows what is on disk; it moves once the change is written.
+            busy: root.storeBusy || root.jobs.length > 0 || root.storeStale
             onToggled: root.setAutoApply(!(root.store.autoApply !== false))
           }
         }
@@ -753,7 +830,7 @@ Panel {
             fontFamily: root.font
             bordered: true
             tooltipText: "Remember the current (applied) layout for this set of screens"
-            onClicked: { root.saveProfile(); root.status = "Saved the layout for this setup." }
+            onClicked: root.saveSetup()
           }
 
           Button {
@@ -806,6 +883,7 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             foreground: root.fg
             checked: root.saveToConfig
+            busy: root.storeBusy || root.jobs.length > 0 || root.storeStale
             onToggled: root.setSaveToConfig(!root.saveToConfig)
           }
         }
@@ -852,7 +930,8 @@ Panel {
             fontFamily: root.font
             bordered: true
             active: root.confirming || root.dirty
-            enabled: root.confirming || root.dirty
+            // Keep waits until the applied layout has been read back.
+            enabled: root.confirming ? root.settled : root.dirty
             opacity: enabled ? 1 : 0.4
             onClicked: root.confirming ? root.keep() : root.apply()
           }
