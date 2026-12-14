@@ -72,9 +72,9 @@ panel.
 - For each plug or unplug the service waits for a pending preview at most 40
   times, 2 s apart. If a preview is still pending after that (Apply clicked
   again and again), no layout is auto-applied for that plug.
-- Keep changes and Revert check the screens when you click. A screen pulled
-  out in the instant between that check and the command to Hyprland is not
-  noticed until the next check.
+- Apply, Keep changes and Revert check the screens right before they act. A
+  screen pulled out in the instant between that check and the command to
+  Hyprland is not noticed until the next check.
 - Only this plugin's panels and service wait for each other. A layout changed
   by anything else during a preview (`hyprctl` in a terminal, Omarchy's own
   display panel, a config reload) is not held back: Keep changes then saves
@@ -186,8 +186,8 @@ interrupted run leaves `monitors.lua` whole: as it was, or already replaced.
 copies). Each change from the panel is laid over the file as it is on disk at
 that moment, so two bars, or an edit of your own, do not undo each other. A
 file that is not valid is never overwritten. A panel reads the file when it
-is opened, after each of its own saves, when the screens change and before
-Keep changes or Revert; it does not watch the file.
+is opened, after each of its own saves, when the screens change, at Apply
+and before Keep changes or Revert; it does not watch the file.
 
 Files written by earlier versions are made private (0600) when the shell
 starts, when a screen is plugged in or out, and on every save.
@@ -198,9 +198,22 @@ A preview is the layout on screen between **Apply** and Keep changes or
 Revert. Plugging a screen in or out during that time must neither change what
 gets saved nor let two layouts be sent to Hyprland at once.
 
-- At Apply the panel notes which screens are connected. Once the layout has
-  settled it notes the layout Hyprland reports. Keep changes saves that noted
-  layout, for those noted screens, and nothing else.
+- At Apply the panel notes the layout you asked for and the layout it was
+  edited against, and takes the marker (below). Only with the marker held
+  does it read the screens again. From that reading, and from nothing read
+  earlier, come the screens the preview is bound to and the layout Revert
+  goes back to.
+- If that reading shows another set of screens, or another layout than the
+  one you edited (the service or something else changed it just before),
+  nothing is sent to Hyprland: the marker is given back, the panel shows what
+  was just read and says "The screens changed just before Apply, so nothing
+  was applied. Check the layout and apply again." If the reading cannot be
+  made, nothing is sent either, the marker is given back and your edits stay.
+  Apply clicked again during a preview is checked the same way; a reading
+  that cannot be made then leaves the preview on screen as it is.
+- Once the applied layout has settled the panel notes the layout Hyprland
+  reports. Keep changes saves that noted layout, for the screens noted at
+  Apply, and nothing else.
 - Keep changes and Revert (the button, or the countdown running out) read the
   screens again first. If the set of screens is no longer the one noted at
   Apply, the preview is over: nothing is saved, the earlier layout is **not**
@@ -214,7 +227,8 @@ gets saved nor let two layouts be sent to Hyprland at once.
   message and the previewed layout stays, unsaved.
 - From Apply until Keep changes or Revert is done, the panel holds the marker
   `$XDG_RUNTIME_DIR/rajshimpi.displays.preview`. It is taken with
-  `displays-store preview` before the layout is sent and given back with
+  `displays-store preview` before the screens are read for the preview and
+  before anything is sent, and given back with
   `displays-store preview-end`. The helper hands it to one holder at a time
   and writes it the same way as the other files (steps 3 to 7 above, decided
   on the file as it is under the lock).

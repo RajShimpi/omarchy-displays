@@ -55,10 +55,14 @@ Panel {
   // A preview belongs to the screens it was made for and to the layout that
   // Hyprland reported once it had settled. Keep saves exactly that layout;
   // Revert puts the snapshot back only onto those same screens.
-  property string previewKey: ""   // Model.setupKey of the screens at Apply
+  property string previewKey: ""   // Model.setupKey of the screens read at Apply, with the marker held
   property var confirmed: null     // the layout read back after the Apply
-  // "keep" or "revert" was asked for: decided once a fresh read is in.
+  // "apply", "keep" or "revert" was asked for: decided once a fresh read is in.
   property string pending: ""
+  // Apply: the layout asked for, and the live layout and screens it was edited against.
+  property var draft: null
+  property var basis: null
+  property string basisKey: ""
   property string revertWhy: ""
   // From Apply until Keep or Revert is done this panel holds a marker, taken
   // and given back through the helper. Service.qml and the panels of other
@@ -238,14 +242,68 @@ Panel {
     }
   }
 
+  // Apply notes what was asked for and what it was edited against, and takes
+  // the marker. Only with the marker held are the screens read again, and that
+  // reading decides: it gives the screens the preview is bound to and the
+  // layout Revert goes back to. Nothing read before the marker is used for either.
   function apply() {
     if (!dirty || applyProc.running || marking || pending !== "") return
-    var first = !confirming
-    if (!first && Model.setupKey(live) !== previewKey) {
-      endPreview(screensChanged)
+    // A layout that was sent is read back first: until then `live` is not what is on screen.
+    if (confirming && !settled) return
+    var again = confirming   // a preview of this panel is on screen already
+    draft = Model.clone(edit)
+    basis = Model.clone(live)
+    basisKey = Model.setupKey(live)
+    status = ""
+    marking = true
+    markAsked = Date.now()
+    enqueue("preview", JSON.stringify({ id: panelId }), "", function() {
+      root.marking = false
+      root.marked = true
+      if (again && !root.confirming) {
+        // The preview this Apply was to replace has ended meanwhile.
+        root.draft = null
+        if (!applyProc.running && root.queuedLua === "") root.unmark()
+        return
+      }
+      // The marker is held. stored() has just asked for a read that begins
+      // now, not before; decided() gets its answer and nothing earlier.
+      root.pending = "apply"
+    }, function(why) {
+      // No marker: nothing is sent. A preview already on screen stays as it is.
+      root.marking = false
+      root.draft = null
+      root.status = "Not applied: " + why.replace(/\.$/, "") + "."
+    })
+  }
+
+  // The read made with the marker held is in (`ok`: it came back). The layout
+  // is sent only if the screens are still exactly what the draft was edited
+  // against; Service.qml or anything else may have changed them since the click.
+  function applyDecided(ok) {
+    var wanted = draft
+    draft = null
+    if (!wanted) return
+    var why = ""
+    if (!ok)
+      why = "Couldn't read the displays just before Apply, so nothing was applied."
+    else if (Model.setupKey(live) !== basisKey || Model.layoutKey(live) !== Model.layoutKey(basis))
+      why = "The screens changed just before Apply, so nothing was applied. Check the layout and apply again."
+    if (why !== "") {
+      if (confirming && ok) {
+        // Changed under a preview that was waiting for Keep: that preview is over too.
+        endPreview(why)
+        return
+      }
+      status = why
+      // A preview already on screen goes on under the marker; without one the marker goes back.
+      if (confirming) return
+      if (ok) edit = Model.clone(live)
+      unmark()
       return
     }
-    if (first) {
+    if (!confirming) {
+      // From the read just made, never from what the panel held at the click.
       snapshot = Model.clone(live)
       previewKey = Model.setupKey(live)
     }
@@ -253,30 +311,10 @@ Panel {
     confirmed = null
     countdown = confirmSeconds
     revertWhy = ""
-    status = ""
-    // The marker first, then the layout: Service.qml takes the same marker
-    // before it applies a saved layout, so the two never run side by side.
-    marking = true
-    markAsked = Date.now()
-    var lua = Model.rules(edit, false).join("\n")
-    enqueue("preview", JSON.stringify({ id: panelId }), "", function() {
-      root.marking = false
-      root.marked = true
-      if (root.confirming) root.run(lua)
-      else if (!applyProc.running && root.queuedLua === "") root.unmark()
-    }, function(why) {
-      // No marker, no preview: nothing was sent to Hyprland.
-      root.marking = false
-      why = "Not applied: " + why.replace(/\.$/, "") + "."
-      if (first) {
-        root.snapshot = null
-        root.countdown = 0
-        root.status = why
-      } else {
-        // The layout of the Apply before this one is still on screen, under the marker taken then.
-        root.revert(why + " Went back to the previous layout.")
-      }
-    })
+    // layoutKey() covers every value a rule is built from (connector, mode,
+    // position, scale, transform, mirror), so `wanted` differs from the read
+    // just made only by the user's edits.
+    run(Model.rules(wanted, false).join("\n"))
   }
 
   // Keep and Revert are decided on what the screens are when they are asked
@@ -284,13 +322,13 @@ Panel {
   function revert(why) {
     if (!snapshot) { edit = Model.clone(live); return }
     if (why) revertWhy = why
-    if (pending !== "") return
+    if (marking || pending !== "") return
     pending = "revert"
     refresh()
   }
 
   function keep() {
-    if (!confirming || !settled || !confirmed || pending !== "") return
+    if (!confirming || !settled || !confirmed || marking || pending !== "") return
     pending = "keep"
     refresh()
   }
@@ -299,6 +337,10 @@ Panel {
   function decided(ok) {
     var what = pending
     pending = ""
+    if (what === "apply") {
+      applyDecided(ok)
+      return
+    }
     if (!confirming) return
     var late = Date.now() - markAsked >= sendWithin
     if (!ok) {
@@ -353,6 +395,7 @@ Panel {
     confirmed = null
     countdown = 0
     pending = ""
+    draft = null
     edit = Model.clone(live)
     status = why
     // An eval still under way gives the marker back when it ends, in ran().
@@ -395,6 +438,11 @@ Panel {
     storeBusy = false
     var job = storeProc.job
     storeProc.job = null
+    // Show what is on disk and on screen now: a read that begins after this
+    // run has ended (refresh() throws away one that began earlier and reads
+    // again). A `then` below may wait for its answer.
+    storeStale = true
+    refresh()
     if (code === 0) {
       if (job.done !== "") status = job.done
       if (job.then) job.then()
@@ -410,9 +458,6 @@ Panel {
         status = "Not saved: " + why
       }
     }
-    // Show what is on disk now.
-    storeStale = true
-    refresh()
     Qt.callLater(runJobs)
   }
 
